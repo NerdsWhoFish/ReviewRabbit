@@ -278,7 +278,7 @@ func (s *Service) AgentAPI() http.Handler {
 	mux.HandleFunc("POST /agent/v1/session/start", s.agentOnly(func(w http.ResponseWriter, r *http.Request, session Session) {
 		var input struct{}
 		if decode(w, r, &input) {
-			reply(w, nil, s.StartSession(r.Context(), session.ID))
+			reply(w, map[string]string{"sessionId": session.ID}, s.StartSession(r.Context(), session.ID))
 		}
 	}))
 	mux.HandleFunc("POST /agent/v1/session/end", s.agentOnly(func(w http.ResponseWriter, r *http.Request, session Session) {

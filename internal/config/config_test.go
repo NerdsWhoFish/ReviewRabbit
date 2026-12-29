@@ -61,11 +61,27 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Listen.Address != "127.0.0.1" || cfg.Listen.Port != "41871" || cfg.Agent.DefaultMode != "blocking" || cfg.Remote.Socket != "" {
 		t.Fatalf("unexpected config defaults: %+v", cfg)
 	}
-	if cfg.Inbox.SelectedTheme().Base != "dracula" || cfg.Inbox.ReviewSound != nil {
+	if cfg.Inbox.SelectedTheme().Base != "dracula" || cfg.Inbox.ReviewSound != nil || !cfg.Inbox.AutoOpen {
 		t.Fatalf("unexpected Inbox appearance defaults: %+v", cfg.Inbox)
 	}
 	if cfg.Agent.Socket != filepath.Join(dir, "data", "agent.sock") || cfg.PromptsDir != filepath.Join(dir, "prompts") {
 		t.Fatalf("unexpected runtime paths: %+v", cfg)
+	}
+}
+
+func TestInboxAutoOpenCanBeDisabled(t *testing.T) {
+	path := filepath.Join(t.TempDir(), fileName)
+	if _, err := Init(path); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil || !cfg.Inbox.AutoOpen {
+		t.Fatalf("starter config auto_open = %t, error = %v", cfg.Inbox.AutoOpen, err)
+	}
+	writeConfig(t, path, "inbox:\n  auto_open: false\n")
+	cfg, err = Load(path)
+	if err != nil || cfg.Inbox.AutoOpen {
+		t.Fatalf("explicit auto_open = %t, error = %v", cfg.Inbox.AutoOpen, err)
 	}
 }
 

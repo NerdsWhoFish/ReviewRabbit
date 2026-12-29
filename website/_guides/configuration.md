@@ -115,7 +115,9 @@ inbox:
   theme: dracula
 ```
 
-Choose `dracula`, `alucard`, or `reviewrabbit` for the built-in palettes. `auto_open` controls the bundled macOS app opening the Inbox for a new edit when no browser is connected.
+Choose `dracula`, `alucard`, or `reviewrabbit` for the built-in palettes.
+
+By default, the bundled macOS app opens the Inbox for new reviews and questions only when the session is blocking and no Inbox tab is connected. Set `auto_open: false` and restart the server to disable automatic launches. You can ask an agent to run `reviewrabbit agent open` in either mode.
 
 ## Private GitHub pull requests
 

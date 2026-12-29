@@ -8,6 +8,16 @@ The `SessionStart` command adds a new or resumed session to the Inbox before its
 
 The browser tab alternates between the ReviewRabbit icon and an exclamation mark while a human review is waiting. With reduced motion enabled, it shows a steady exclamation mark. When a required check cannot finish, the Inbox and agent feedback identify the check that failed.
 
+## Open the Inbox on request
+
+The bundled macOS app can open the Inbox for a blocking session when a new review or question arrives and no Inbox tab is connected. Non-blocking sessions leave the browser alone. The broker handles this automatically, so keep browser commands out of hooks.
+
+When you ask to see the Inbox, your agent can run `reviewrabbit agent open` in its trusted project. This makes the session visible, prints its link, and opens it in the local browser using macOS `open` or Linux `xdg-open`. It works with `inbox.auto_open: false`. An older broker that omits the session ID opens the Inbox home page.
+
+Codex supplies the thread ID automatically. For Claude Code, run `reviewrabbit agent open --host claude --session <native-session-id>`. Custom adapters use their registered session token.
+
+Use `reviewrabbit agent open --print-url` to get the link without launching a browser. On a remote host, use the [address reachable by the reviewer](remote-access.md) and keep the link's session fragment. Pass the same configuration and port overrides as the server. For a dynamically assigned port, use the URL in the server startup log.
+
 ## Codex
 
 Merge the shown entries into the trusted project's `.codex/hooks.json`. Review and trust the new definitions with `/hooks`. Run the native release with `onFailure` support. Start the local Codex app-server daemon with `codex app-server daemon start` for session queueing and resume. Use the same daemon for the Codex client when you want ReviewRabbit to wake idle sessions. Set `agent.codex_socket` if that daemon uses a custom Unix socket.
@@ -113,7 +123,7 @@ The separate `AskUserQuestion` hook holds supported Claude Code questions in the
 
 ## Pre-write checks and review
 
-In both modes, open the batch in the Inbox as soon as it shows **Queued**. The Inbox advances through **Linting**, **Checking language servers**, and **AI review** as those stages run. Required lint and language-server errors return directly to the coding agent. Enabled reviewers get the frozen unified diff and check findings only after required checks pass.
+In both modes, you can inspect the batch as soon as it shows **Queued**. The Inbox advances through **Linting**, **Checking language servers**, and **AI review** as those stages run. Required lint and language-server errors return directly to the coding agent. Enabled reviewers get the frozen unified diff and check findings only after required checks pass.
 
 Codex groups disjoint native edits already arriving for the same turn and scope in a short collection window. Claude Code checks one held edit call at a time. A single multi-file operation can include all the files a coordinated change needs. Custom adapters check each submitted proposal. The checks start as soon as the batch is ready, including when the coding agent keeps working.
 
@@ -275,7 +285,7 @@ Use HTTP over the configured Unix socket, normally `~/.config/reviewrabbit/data/
 | `/session/name` | `{"name":"New name"}` or `{"clear":true}` |
 | `/session/description` | `{"description":"Current work"}` or `{"clear":true}` |
 | `/session/mode` | `{"mode":"blocking"}` or `{"mode":"non-blocking"}` for the authenticated session |
-| `/session/start` | `{}` to show the authenticated session before its first Inbox item |
+| `/session/start` | `{}` to show the authenticated session before its first Inbox item. Returns its public `sessionId` for Inbox links. |
 | `/session/end` | `{}` to close the authenticated session |
 | `/reviews` | Unique `requestId` and `kind`. Use `url` for `github-pr`. Use `title`, `files` or `markdown`, and optional `comments` and `subagent` for `edit` or `markdown`. |
 | `/reviews/{id}/applied` | `revision` and Boolean `applied`, with optional `files` (each a reviewed `path` and Boolean `applied`) and `inputChanged` when the tool input changed after review. A broker that rejects the optional fields with HTTP 400 receives the two required fields again. |

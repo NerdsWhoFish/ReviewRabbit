@@ -57,7 +57,7 @@ type Inbox struct {
 	HistoryRetentionDays *int             `yaml:"history_retention_days"`
 	ReviewSound          *bool            `yaml:"review_sound"`
 	WrapLines            *bool            `yaml:"wrap_lines"`
-	AutoOpen             *bool            `yaml:"auto_open"`
+	AutoOpen             bool             `yaml:"auto_open"`
 	Theme                string           `yaml:"theme"`
 	Themes               map[string]Theme `yaml:"themes"`
 }
@@ -157,7 +157,7 @@ func Load(path string) (Config, error) {
 	cfg := Config{
 		Listen:     Listen{Address: "127.0.0.1", Port: "41871"},
 		Agent:      Agent{DefaultMode: "blocking"},
-		Inbox:      Inbox{Theme: "dracula"},
+		Inbox:      Inbox{Theme: "dracula", AutoOpen: true},
 		DataDir:    filepath.Join(base, "data"),
 		PromptsDir: filepath.Join(base, "prompts"),
 	}

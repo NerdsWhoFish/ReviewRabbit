@@ -1,6 +1,6 @@
 ---
 name: reviewrabbit
-description: Use ReviewRabbit to describe work, send native agent questions, publish a Codex checklist, queue edits and notes, or respond to review feedback.
+description: Open the ReviewRabbit Inbox on request, describe work, send native agent questions, publish a Codex checklist, queue edits and notes, or respond to review feedback.
 ---
 
 # ReviewRabbit
@@ -8,6 +8,14 @@ description: Use ReviewRabbit to describe work, send native agent questions, pub
 ReviewRabbit routes work to the Inbox for the current agent session. Use the configured native file tools for edits so the broker can preview, check, and route them. In Claude Code, change a notebook by writing the complete `.ipynb` file with `Write`; ReviewRabbit denies `NotebookEdit` because it cannot preview that tool's output.
 
 If a denial says ReviewRabbit is restarting or unreachable, the hooks already waited about 30 seconds. Wait a few seconds and retry the same edit before reporting a problem. Other denials name the failing stage or check; address that cause instead of retrying unchanged.
+
+## Open the Inbox on request
+
+When the human asks to open ReviewRabbit, run `reviewrabbit agent open` from the current session's trusted directory. Use the same identity flags as `agent describe`. Leave automatic opening to the broker. It checks for a blocking session and a disconnected Inbox. Never run the command automatically.
+
+For a link or a remote session, run `reviewrabbit agent open --print-url`. Share the link using the reviewer's accessible Inbox address and keep the session fragment. If the launcher fails, share the printed link.
+
+If the installed CLI predates `agent open`, check the configured listener. On a Mac using the default local address, run `/usr/bin/open http://127.0.0.1:41871/` only when asked.
 
 ## Maintain the session description
 

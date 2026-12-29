@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
-	"net/url"
 
 	"github.com/NerdsWhoFish/ReviewRabbit/internal/cli"
 	"github.com/NerdsWhoFish/ReviewRabbit/internal/review"
@@ -39,13 +37,7 @@ func agentReviewChangeCommand() *urfavecli.Command {
 				return err
 			}
 			if cfg.Listen.Port != "0" {
-				address := cfg.Listen.Address
-				if address == "0.0.0.0" {
-					address = "127.0.0.1"
-				}
-				link := url.URL{Scheme: "http", Host: net.JoinHostPort(address, cfg.Listen.Port), Path: "/",
-					Fragment: url.Values{"session": {result.SessionID}, "review": {result.ID}}.Encode()}
-				result.URL = link.String()
+				result.URL = inboxLink(cfg.Listen, result.SessionID, result.ID)
 			}
 			return json.NewEncoder(cmd.Root().Writer).Encode(result)
 		},

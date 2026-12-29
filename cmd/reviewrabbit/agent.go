@@ -188,6 +188,7 @@ func agentCommands() *urfavecli.Command {
 			},
 		},
 		agentRequest("register", "Register a session from JSON", "sessions", false),
+		agentOpenCommand(openBrowser),
 		agentNameCommand(),
 		agentDescribeCommand(),
 		agentModeCommand(),

@@ -113,7 +113,7 @@ func (s *Service) SubmitPR(ctx context.Context, session Session, proposal Propos
 	s.syncPRCheckpoint(ctx, key)
 	s.changed()
 	if newReviews {
-		s.notifyInbox(ctx)
+		s.notifyInbox(ctx, session.ID)
 	}
 	s.startPRWork(ctx, key, *state, revision, len(result.Files) != 0)
 	return result, nil

@@ -8,10 +8,8 @@ import (
 	"maps"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
@@ -36,6 +34,14 @@ func serveWith(logger *slog.Logger) func(context.Context, config.Config) error {
 	}
 }
 
+func shutdownTelemetry(diagnostics *telemetry.Runtime, logger *slog.Logger) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := diagnostics.Shutdown(ctx); err != nil {
+		logger.Warn("OpenTelemetry shutdown could not flush all signals")
+	}
+}
+
 func serve(ctx context.Context, logger *slog.Logger, cfg config.Config) error {
 	listener, err := server.Listen(cfg.Listen.Address, cfg.Listen.Port)
 	if err != nil {
@@ -44,11 +50,7 @@ func serve(ctx context.Context, logger *slog.Logger, cfg config.Config) error {
 	defer func() { _ = listener.Close() }()
 	bound := listener.Addr().(*net.TCPAddr).AddrPort()
 	address := bound.Addr().Unmap()
-	inboxAddress := address
-	if address == netip.IPv4Unspecified() {
-		inboxAddress = netip.AddrFrom4([4]byte{127, 0, 0, 1})
-	}
-	inboxURL := "http://" + netip.AddrPortFrom(inboxAddress, bound.Port()).String()
+	inboxURL := inboxOrigin(address.String(), fmt.Sprint(bound.Port()))
 	if _, err := os.Lstat(cfg.PromptsDir); errors.Is(err, os.ErrNotExist) {
 		if err := (prompts.Library{Dir: cfg.PromptsDir}).Seed(); err != nil {
 			return err
@@ -60,21 +62,15 @@ func serve(ctx context.Context, logger *slog.Logger, cfg config.Config) error {
 	if err != nil {
 		return err
 	}
-	defer func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := diagnostics.Shutdown(shutdownCtx); err != nil {
-			logger.Warn("OpenTelemetry shutdown could not flush all signals")
-		}
-	}()
+	defer shutdownTelemetry(diagnostics, logger)
 	ops, closeNavigation := reviewOperations(cfg)
 	defer closeNavigation()
 	ops.Logger, ops.Tracer = diagnostics.Logger(), diagnostics.Tracer()
 	configurePullRequests(cfg, &ops)
 	assets := web.Assets()
-	if runtime.GOOS == "darwin" && assets != nil && (cfg.Inbox.AutoOpen == nil || *cfg.Inbox.AutoOpen) {
+	if runtime.GOOS == "darwin" && assets != nil && cfg.Inbox.AutoOpen {
 		ops.OpenInbox = func(ctx context.Context) error {
-			return exec.CommandContext(ctx, "/usr/bin/open", inboxURL+"/").Run()
+			return openBrowser(ctx, inboxURL+"/")
 		}
 	}
 	ops.LookupCodexTitle = func(ctx context.Context, session review.Session) (string, error) {
