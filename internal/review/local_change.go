@@ -89,7 +89,7 @@ func (s *Service) SubmitLocalChange(ctx context.Context, session Session, input 
 	span.SetAttributes(attribute.Int("reviewhatch.local_change.files", len(change.Files)))
 	s.startLocalChangeWork(ctx, session, item.Review)
 	s.wakeReviewerWork()
-	s.notifyInbox(ctx)
+	s.notifyInbox(ctx, session.ID)
 	return localStatus(item.Review, true, change.Committed), nil
 }
 

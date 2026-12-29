@@ -2,10 +2,12 @@ package review
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -31,8 +33,14 @@ func (s *Service) connectBrowser() func() {
 	}
 }
 
-func (s *Service) notifyInbox(ctx context.Context) {
+func (s *Service) notifyInbox(ctx context.Context, sessionID string) {
 	if s.ops.OpenInbox == nil {
+		return
+	}
+	// An import or question can outlive a mode change. Full-change reviews
+	// also require approval even when their session is non-blocking.
+	owner, err := s.reviewOwner(sessionID)
+	if err != nil || owner.Mode != Blocking {
 		return
 	}
 	s.mu.Lock()
@@ -44,16 +52,23 @@ func (s *Service) notifyInbox(ctx context.Context) {
 	s.mu.Unlock()
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		defer cancel()
-		ctx, span := s.ops.Tracer.Start(ctx, "review.inbox.open")
-		defer span.End()
-		if err := s.ops.OpenInbox(ctx); err != nil {
-			span.SetStatus(codes.Error, "")
-			span.SetAttributes(attribute.String("reviewhatch.outcome", "failed"))
-			s.ops.Logger.WarnContext(ctx, "Could not open the local ReviewRabbit Inbox")
-			return
-		}
-		span.SetAttributes(attribute.String("reviewhatch.outcome", "opened"))
+		_ = LaunchInbox(context.WithoutCancel(ctx), s.ops.Logger, s.ops.Tracer, s.ops.OpenInbox)
 	}()
+}
+
+func LaunchInbox(ctx context.Context, logger *slog.Logger, tracer trace.Tracer, open func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	ctx, span := tracer.Start(ctx, "review.inbox.open")
+	defer span.End()
+	err := open(ctx)
+	level, outcome := slog.LevelInfo, "opened"
+	if err != nil {
+		span.SetStatus(codes.Error, "")
+		level, outcome = slog.LevelWarn, "failed"
+	}
+	span.SetAttributes(attribute.String("reviewhatch.outcome", outcome))
+	logger.Log(ctx, level, "Inbox browser launch", "reviewhatch.outcome", outcome,
+		"trace_id", span.SpanContext().TraceID().String(), "span_id", span.SpanContext().SpanID().String())
+	return err
 }

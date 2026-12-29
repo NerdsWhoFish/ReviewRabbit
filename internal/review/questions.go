@@ -197,7 +197,7 @@ func (s *Service) watchQuestion(session Session, key questionWatch) {
 			return nil
 		}
 		s.changed()
-		s.notifyInbox(ctx)
+		s.notifyInbox(ctx, session.ID)
 		return created.answers
 	})
 	publishMu.Lock()

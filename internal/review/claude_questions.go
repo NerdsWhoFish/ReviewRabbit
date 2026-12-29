@@ -64,7 +64,7 @@ func (s *Service) holdClaudeQuestion(ctx context.Context, session Session, call 
 		return nil, ErrConflict
 	}
 	s.changed()
-	s.notifyInbox(ctx)
+	s.notifyInbox(ctx, session.ID)
 
 	var answers map[string]string
 	select {

@@ -58,6 +58,8 @@ For agents that load project skills, invoke `$reviewrabbit` from this checkout t
 
 ## Agent integrations
 
+On macOS, a new review or question opens the Inbox automatically only when the session is blocking and no browser is connected. In either mode, ask your agent to [open its Inbox](docs/agents.md#open-the-inbox-on-request) with `reviewrabbit agent open`. Set `inbox.auto_open: false` and restart the server to disable automatic launches.
+
 | Host | Integrated tools and delivery |
 | --- | --- |
 | Codex | The native `apply_patch` hook holds a proposed edit. Its waiting call can receive a denial or lint findings. Use the same local app-server daemon for Codex and ReviewRabbit to deliver later feedback to an idle thread and relay native questions for saved threads. Secret questions stay in Codex. Enable `tools.update_plan.enabled` for checklists and `features.default_mode_request_user_input` for Default-mode questions, then start a new thread or unload and reopen the existing one. [Codex setup](docs/agents.md#codex) |

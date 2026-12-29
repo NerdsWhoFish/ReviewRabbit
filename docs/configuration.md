@@ -126,8 +126,10 @@ Closing a session from its menu or with a [`SessionEnd` hook](agents.md#close-fi
 A blocking review that passed its checks stays in the Inbox if the waiting hook ends, including when Codex reaches the configured hook timeout. The Inbox shows **Hook ended** and keeps your current review and notes. Send approval or request changes to deliver your decision and inline comments to the original agent. A late approval records the decision as feedback. The agent must submit a fresh edit through its normal review gate to make the change. When the same session retries the same edit with matching before and after contents, ReviewRabbit brings the old reviewer and agent annotations into the fresh review.
 
 Codex and Claude Code sessions appear when their `SessionStart` hook runs. Use the session menu to choose its review mode before the first edit. Adapters can report a session start or submit an Inbox item to make the session visible.
-On macOS the bundled app opens the local Inbox for a new edit when no browser is connected.
-Set `inbox.auto_open: false` to turn this off.
+
+By default, the bundled macOS app opens the Inbox for a new review or question only when the session is blocking and no Inbox tab is connected. A tab on another device counts as connected. Edits that fail required checks stay quiet. A non-blocking session stays quiet even for a full-change review that requires approval.
+
+Set `inbox.auto_open: false` and restart the server to disable automatic launches in both modes. You can still ask the agent to [open its Inbox](agents.md#open-the-inbox-on-request).
 
 The Inbox plays a chime for newly waiting human reviews after you interact with the page and the browser permits audio. Existing pending reviews stay silent when opening or refreshing the Inbox. Set `inbox.review_sound: false` to turn off the chime.
 

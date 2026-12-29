@@ -6,6 +6,10 @@ order: 1
 
 Run `command -v reviewrabbit` on the agent host to get the executable path. Replace `/absolute/path/to/reviewrabbit` in the hook commands with that path. When you use a custom configuration file, pass the same `--config` option to the server and your hook commands.
 
+## Open the Inbox on request
+
+Ask your agent to run `reviewrabbit agent open` to open its session in the local browser. For a link without a browser launch, use `reviewrabbit agent open --print-url`. Codex supplies the thread ID automatically. Claude Code needs `--host claude --session <native-session-id>`.
+
 ## Codex
 
 Merge these entries into `.codex/hooks.json` in a trusted checkout, or use `~/.codex/hooks.json` for a global install. Trust the updated hooks in Codex with `/hooks`. Use a Codex release with `onFailure` support.

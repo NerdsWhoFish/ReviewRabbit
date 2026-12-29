@@ -68,7 +68,7 @@ func (s *Service) submitPrepared(ctx context.Context, session Session, proposal 
 	if err := s.check(ctx, session, item); err != nil {
 		return Verdict{}, err
 	}
-	s.notifyInbox(ctx)
+	notify := item.Mode == Blocking
 	for {
 		changed := s.Changed()
 		current, err := s.Review(item.ID)
@@ -80,6 +80,10 @@ func (s *Service) submitPrepared(ctx context.Context, session Session, proposal 
 				return Verdict{}, ctx.Err()
 			}
 			return s.handoff(ctx, session, current, proposal.ReserveFeedback)
+		}
+		if notify && current.Status == Pending {
+			s.notifyInbox(ctx, current.SessionID)
+			notify = false
 		}
 		select {
 		case <-ctx.Done():
