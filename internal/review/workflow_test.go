@@ -169,11 +169,11 @@ func TestReviewDecisionsAndDeliveryRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s.deliverNext(ctx, func(_ context.Context, agent Session, feedback Feedback) string {
+	s.deliverNext(ctx, func(_ context.Context, agent Session, feedback WakeRequest) WakeResult {
 		if agent.ID != b.ID || feedback.ID != denied.verdict.FeedbackID || feedback.Text != "wake "+feedback.ID {
 			t.Errorf("incorrect wake: %+v %+v", agent, feedback)
 		}
-		return deliveryNotified
+		return WakeNotified
 	})
 	feedback, err := s.ClaimFeedback(ctx, b, denied.verdict.FeedbackID)
 	if err != nil || !strings.HasPrefix(feedback.Text, "request_changes ") {
@@ -315,9 +315,9 @@ func TestWakeKeepsInvalidTemplatesPendingAndRecordsAnUnavailableSession(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.deliverNext(t.Context(), func(context.Context, Session, Feedback) string {
+	s.deliverNext(t.Context(), func(context.Context, Session, WakeRequest) WakeResult {
 		t.Fatal("wake skipped a missing event template")
-		return deliveryFailed
+		return WakeFailed
 	})
 	if current, _ := s.Review(item.ID); current.DeliveryStatus != deliveryPending {
 		t.Fatalf("missing template changed delivery: %+v", current)
@@ -338,14 +338,14 @@ func TestWakeKeepsInvalidTemplatesPendingAndRecordsAnUnavailableSession(t *testi
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.deliverNext(t.Context(), func(_ context.Context, agent Session, feedback Feedback) string {
+		s.deliverNext(t.Context(), func(_ context.Context, agent Session, feedback WakeRequest) WakeResult {
 			if agent.ID != session.ID || feedback.ID != record.ID || feedback.Text != "wake: operator template feedback" {
 				t.Errorf("unexpected wake: %+v", feedback)
 			}
-			return deliveryPending
+			return WakeRetry
 		})
 	}
-	if current, _ := s.Review(item.ID); current.DeliveryStatus != deliveryFailed {
-		t.Fatalf("permanently unavailable session: %+v", current)
+	if current, _ := s.Review(item.ID); current.DeliveryStatus != deliveryClaimOnly {
+		t.Fatalf("exhausted wake did not fall back to hook pickup: %+v", current)
 	}
 }

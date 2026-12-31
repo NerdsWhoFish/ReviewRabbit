@@ -16,13 +16,14 @@ import (
 	"time"
 
 	"github.com/NerdsWhoFish/ReviewRabbit/internal/telemetry"
+	logpb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/protobuf/proto"
 )
 
 func TestReviewWorkflowExportsSanitizedTrace(t *testing.T) {
 	var mu sync.Mutex
-	var batches [][]byte
+	var batches, logBatches [][]byte
 	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -32,11 +33,14 @@ func TestReviewWorkflowExportsSanitizedTrace(t *testing.T) {
 		if bytes.Contains(body, []byte("private-fixture")) {
 			t.Error("private fixture data reached OTLP")
 		}
-		if r.URL.Path == "/v1/traces" {
-			mu.Lock()
+		mu.Lock()
+		switch r.URL.Path {
+		case "/v1/traces":
 			batches = append(batches, body)
-			mu.Unlock()
+		case "/v1/logs":
+			logBatches = append(logBatches, body)
 		}
+		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer collector.Close()
@@ -149,13 +153,51 @@ func TestReviewWorkflowExportsSanitizedTrace(t *testing.T) {
 		t.Fatalf("submit: %d %s", response.Code, response.Body)
 	}
 	var deliveredTo string
-	s.deliverNext(t.Context(), func(_ context.Context, recipient Session, _ Feedback) string {
+	s.deliverNext(t.Context(), func(_ context.Context, recipient Session, _ WakeRequest) WakeResult {
 		deliveredTo = recipient.ID
-		return deliveryAcknowledged
+		return WakeAccepted
 	})
 	if deliveredTo != session.ID {
 		t.Fatal("title lookup failure prevented feedback delivery")
 	}
+	at := time.Now()
+	postNativeFixture(t, s, "sessions", token, at, registration, http.StatusOK)
+	markStopFixture(t, s, token, at, http.StatusOK)
+	planRequest := httptest.NewRequest(http.MethodPost, "/agent/v1/reviews", strings.NewReader(`{"requestId":"plan","kind":"markdown","title":"private-fixture","markdown":"# Plan"}`))
+	planRequest.Header.Set("Authorization", "Bearer "+token)
+	planRequest.Header.Set("traceparent", request.Header.Get("traceparent"))
+	planResponse := httptest.NewRecorder()
+	agentAPI.ServeHTTP(planResponse, planRequest)
+	var plan Verdict
+	if err := json.NewDecoder(planResponse.Body).Decode(&plan); err != nil || planResponse.Code != http.StatusOK {
+		t.Fatalf("plan intake: %d, %v", planResponse.Code, err)
+	}
+	var wakeIDs []string
+	for _, outcome := range []WakeResult{WakeRetry, WakeUnconfirmed} {
+		if _, err := s.Decide(t.Context(), plan.ID, Decision{Revision: plan.Revision, Action: "feedback", Comments: []Comment{{Body: "private-fixture note"}}}); err != nil {
+			t.Fatal(err)
+		}
+		s.deliverNext(t.Context(), func(_ context.Context, _ Session, request WakeRequest) WakeResult {
+			wakeIDs = append(wakeIDs, request.ID)
+			if request.Route != WakePostStop || !request.CanSend() {
+				t.Errorf("post-Stop feedback did not reserve the expected route: %s", request.Route)
+			}
+			return outcome
+		})
+		if outcome == WakeRetry {
+			feedback, err := s.ClaimFeedback(t.Context(), session, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.AckFeedback(session, feedback.ID, deliveryAcknowledged); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	s.deliverNext(t.Context(), func(context.Context, Session, WakeRequest) WakeResult {
+		t.Fatal("an empty scan attempted a wake")
+		return WakeFailed
+	})
 	if err := s.setReviewerSelection(t.Context(), session.ID, reviewerSelection{Name: "private-fixture", Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -189,10 +231,16 @@ func TestReviewWorkflowExportsSanitizedTrace(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	found := make(map[string]bool)
+	wakeSpans := make(map[string][]byte)
 	var reopened, lintRejected, attributed bool
 	for _, body := range batches {
 		if bytes.Contains(body, []byte(session.ID)) || bytes.Contains(body, []byte(item.AgentReviews[0].ID)) {
 			t.Error("session or assignment record ID reached OTLP")
+		}
+		for _, id := range wakeIDs {
+			if bytes.Contains(body, []byte(id)) {
+				t.Error("delivery ID reached OTLP traces")
+			}
 		}
 		result := &tracepb.ExportTraceServiceRequest{}
 		if err := proto.Unmarshal(body, result); err != nil {
@@ -202,13 +250,24 @@ func TestReviewWorkflowExportsSanitizedTrace(t *testing.T) {
 			for _, scope := range resource.ScopeSpans {
 				for _, span := range scope.Spans {
 					found[span.Name] = true
+					attrs := make(map[string]string)
 					for _, field := range span.Attributes {
+						attrs[field.Key] = field.Value.GetStringValue()
 						reopened = reopened || span.Name == "review.intake" &&
 							field.Key == "reviewhatch.session_reopened" && field.Value.GetBoolValue()
 						attributed = attributed || span.Name == "review.intake" &&
 							field.Key == "reviewhatch.subagent_attributed" && field.Value.GetBoolValue()
 						lintRejected = lintRejected || span.Name == "review.lint" &&
 							field.Key == "reviewhatch.outcome" && field.Value.GetStringValue() == "rejected"
+					}
+					if span.Name == "review.feedback.wake" {
+						outcome := attrs["reviewhatch.wake.outcome"]
+						if outcome == "safe_miss" || outcome == "unconfirmed" {
+							if attrs["reviewhatch.wake.host"] != "codex" || attrs["reviewhatch.wake.route"] != "post_stop" {
+								t.Errorf("unexpected wake attributes: %v", attrs)
+							}
+						}
+						wakeSpans[outcome] = span.TraceId
 					}
 					if span.Name == "review.intake" || span.Name == "review.lint" {
 						if !bytes.Equal(span.TraceId, bytes.Repeat([]byte{0x11}, 16)) {
@@ -218,6 +277,38 @@ func TestReviewWorkflowExportsSanitizedTrace(t *testing.T) {
 				}
 			}
 		}
+	}
+	for _, outcome := range []string{"no_reservation", "safe_miss", "unconfirmed"} {
+		if len(wakeSpans[outcome]) == 0 {
+			t.Errorf("missing wake outcome %s", outcome)
+		}
+	}
+	correlated := make(map[string]bool)
+	for _, body := range logBatches {
+		for _, id := range append(wakeIDs, session.ID) {
+			if bytes.Contains(body, []byte(id)) {
+				t.Error("delivery or session ID reached OTLP logs")
+			}
+		}
+		result := &logpb.ExportLogsServiceRequest{}
+		if err := proto.Unmarshal(body, result); err != nil {
+			t.Fatal(err)
+		}
+		for _, resource := range result.ResourceLogs {
+			for _, scope := range resource.ScopeLogs {
+				for _, record := range scope.LogRecords {
+					for _, attr := range record.Attributes {
+						if attr.Key == "reviewhatch.wake.outcome" {
+							outcome := attr.Value.GetStringValue()
+							correlated[outcome] = len(record.TraceId) > 0 && bytes.Equal(record.TraceId, wakeSpans[outcome])
+						}
+					}
+				}
+			}
+		}
+	}
+	if !correlated["safe_miss"] || !correlated["unconfirmed"] {
+		t.Errorf("missing wake trace/log correlation: %v", correlated)
 	}
 	for _, name := range []string{
 		"POST /agent/v1/reviews", "review.intake", "review.lint", "review.storage.write", "review.feedback.wake",

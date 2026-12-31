@@ -7,8 +7,12 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
+func nativeSession(session Session) bool {
+	return session.Agent == "codex" || session.Agent == "claude"
+}
+
 func (s *Service) sessionThreadKey(session Session) string {
-	if (session.Agent == "codex" || session.Agent == "claude") && s.sessionAuthorized(session) {
+	if nativeSession(session) && s.sessionAuthorized(session) {
 		return session.Agent + "\x00" + session.NativeID
 	}
 	return session.ID

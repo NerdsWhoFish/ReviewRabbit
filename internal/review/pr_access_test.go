@@ -176,12 +176,12 @@ func TestRevokedPRFeedbackDoesNotEnterLocalAgentDelivery(t *testing.T) {
 	}
 	feedback("wakeable feedback")
 	woke := false
-	s.deliverNext(t.Context(), func(_ context.Context, agent Session, delivered Feedback) string {
+	s.deliverNext(t.Context(), func(_ context.Context, agent Session, delivered WakeRequest) WakeResult {
 		woke = true
 		if agent.ID != owner.ID || delivered.Text != "wakeable feedback" {
 			t.Errorf("unexpected feedback reached the local agent: %+v", delivered)
 		}
-		return deliveryAcknowledged
+		return WakeAccepted
 	})
 	if !woke {
 		t.Fatal("revoked feedback masked an authorized wake")

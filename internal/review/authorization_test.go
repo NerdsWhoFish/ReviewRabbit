@@ -71,9 +71,9 @@ func TestVerifiedNativeRegistrationKeepsLegacyFeedbackSeparate(t *testing.T) {
 		t.Fatalf("moved legacy review: %+v, %v", stored, err)
 	}
 	s.refreshNativeTitle(t.Context(), old)
-	s.deliverNext(t.Context(), func(context.Context, Session, Feedback) string {
+	s.deliverNext(t.Context(), func(context.Context, Session, WakeRequest) WakeResult {
 		t.Fatal("woke a native session for legacy feedback")
-		return deliveryFailed
+		return WakeFailed
 	})
 	if _, err := s.ClaimFeedback(t.Context(), verified, ""); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("claimed legacy feedback: %v", err)
@@ -130,9 +130,9 @@ func TestReservedDenialFeedbackGoesToTheWaitingCaller(t *testing.T) {
 		if err != nil || v.FeedbackID == "" {
 			t.Fatalf("denial: %+v %v", v, err)
 		}
-		s.deliverNext(t.Context(), func(context.Context, Session, Feedback) string {
+		s.deliverNext(t.Context(), func(context.Context, Session, WakeRequest) WakeResult {
 			t.Fatal("reserved feedback woke another turn")
-			return deliveryFailed
+			return WakeFailed
 		})
 		if _, err := s.ClaimFeedback(t.Context(), session, ""); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("general claim obtained reserved feedback: %v", err)

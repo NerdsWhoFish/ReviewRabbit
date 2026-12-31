@@ -279,10 +279,10 @@ func validLabel(value string, max int) bool {
 }
 
 func (s *Service) Register(token string, data Registration) (Session, error) {
-	return s.register(context.Background(), token, data)
+	return s.register(context.Background(), token, data, time.Time{})
 }
 
-func (s *Service) register(ctx context.Context, token string, data Registration) (Session, error) {
+func (s *Service) register(ctx context.Context, token string, data Registration, activityAt time.Time) (Session, error) {
 	if len(token) < 32 || len(token) > 128 || !validLabel(data.Agent, 48) || !validLabel(data.Name, 160) ||
 		!validLabel(data.NativeID, 180) || len(data.Capabilities) > 32 || s.ops.AuthorizeRoot == nil {
 		return Session{}, ErrInvalid
@@ -316,6 +316,9 @@ func (s *Service) register(ctx context.Context, token string, data Registration)
 	if !s.sessionAuthorized(candidate) {
 		return Session{}, ErrForbidden
 	}
+	if !activityAt.IsZero() && !nativeSession(candidate) {
+		return Session{}, ErrInvalid
+	}
 	key := tokenDigest(data.Agent + "\x00" + data.NativeID + "\x00" + root)
 	var session Session
 	visibleChange := false
@@ -330,6 +333,9 @@ func (s *Service) register(ctx context.Context, token string, data Registration)
 				return err
 			}
 			if session.Credential == digest {
+				if err := s.observeActivity(tx, session, activityAt); err != nil {
+					return err
+				}
 				if data.NativeTitle != nil && session.NativeTitle != title {
 					before := session.displayName()
 					session.NativeTitle = title
@@ -374,6 +380,9 @@ func (s *Service) register(ctx context.Context, token string, data Registration)
 		if err := put(tx, sessionKeys, key, session.ID); err != nil {
 			return err
 		}
+		if err := s.observeActivity(tx, session, activityAt); err != nil {
+			return err
+		}
 		visibleChange = true
 		return put(tx, credentials, digest, session.ID)
 	})
@@ -395,7 +404,7 @@ func (s *Service) register(ctx context.Context, token string, data Registration)
 }
 
 func (s *Service) sessionAuthorized(session Session) bool {
-	if session.Agent == "codex" || session.Agent == "claude" {
+	if nativeSession(session) {
 		return s.ops.AuthenticateNative != nil && s.ops.AuthenticateNative(session)
 	}
 	return true

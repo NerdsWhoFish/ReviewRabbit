@@ -234,6 +234,21 @@ export function statusTitle(status: Status, check?: Item['check'], kind?: Item['
   return Object.hasOwn(statuses, status) ? statuses[status] : readableState(status)
 }
 
+export function deliveryTitle(state: string): string {
+  switch (state) {
+    case 'pending':
+    case 'waking':
+    case 'notified':
+    case 'claimed': return 'Waiting for agent'
+    case 'claim_only': return 'Waiting for next prompt or resume'
+    case 'delivered': return 'Handed off to agent host'
+    case 'uncertain': return 'Handoff unconfirmed'
+    case 'failed': return 'Feedback could not be handed off'
+    case 'expired': return 'Feedback notice expired'
+    default: return 'Feedback status unavailable'
+  }
+}
+
 // Newer brokers can send states this build does not know yet.
 export function readableState(value: unknown): string {
   const words = typeof value === 'string' ? value.replace(/([a-z])([A-Z])/g, '$1 $2').replaceAll(/[_-]+/g, ' ').trim().toLowerCase() : ''

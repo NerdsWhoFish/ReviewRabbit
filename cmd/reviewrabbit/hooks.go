@@ -35,6 +35,14 @@ func runHook(ctx context.Context, cfg config.Config, event agenthook.Event, outp
 	if err := agenthook.Respond(output, event, response.Response); err != nil {
 		return err
 	}
+	if !response.stoppedAt.IsZero() {
+		reportCtx, cancel := context.WithTimeout(ctx, time.Second)
+		err := response.client.send(reportCtx, "session/stop", map[string]time.Time{"activityAt": response.stoppedAt}, nil)
+		cancel()
+		if err != nil && !errors.Is(err, agentStatus(http.StatusNotFound)) {
+			_, _ = fmt.Fprintln(diagnostics, "ReviewRabbit could not record the finished turn.")
+		}
+	}
 	for _, id := range response.claims {
 		ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		err := response.client.send(ackCtx, "feedback/"+id+"/ack", map[string]string{"state": "delivered"}, nil)
@@ -48,8 +56,9 @@ func runHook(ctx context.Context, cfg config.Config, event agenthook.Event, outp
 
 type hookResponse struct {
 	agenthook.Response
-	client agentClient
-	claims []string
+	client    agentClient
+	claims    []string
+	stoppedAt time.Time
 }
 
 // Both the host and the agent can see these diagnostics.
@@ -76,6 +85,7 @@ func brokerFailure(stage string, err error) hookFailure {
 }
 
 func handleHook(ctx context.Context, cfg config.Config, event agenthook.Event) (hookResponse, error) {
+	activityAt := time.Now().UTC()
 	if event.IsClaudeQuestion() {
 		return relayClaudeQuestion(ctx, cfg, event), nil
 	}
@@ -106,7 +116,11 @@ func handleHook(ctx context.Context, cfg config.Config, event agenthook.Event) (
 	}
 	client := newAgentClient(cfg.Agent.Socket, token)
 	response := hookResponse{client: client}
-	if err := registerHook(ctx, client, event, root); err != nil {
+	registrationAt := activityAt
+	if event.Name == agenthook.SessionEnd {
+		registrationAt = time.Time{}
+	}
+	if err := registerHookActivity(ctx, client, event, root, registrationAt); err != nil {
 		return response, brokerFailure("session registration", err)
 	}
 	if checkTurn {
@@ -116,11 +130,13 @@ func handleHook(ctx context.Context, cfg config.Config, event agenthook.Event) (
 		}
 	}
 	if event.Name == agenthook.SessionStart && event.Source != "compact" {
+		client.activityAt = activityAt
 		if err := client.send(ctx, "session/start", struct{}{}, nil); err != nil && !errors.Is(err, agentStatus(http.StatusNotFound)) {
 			return response, brokerFailure("session start", err)
 		}
 	}
 	if event.Name == agenthook.SessionEnd {
+		client.activityAt = activityAt
 		if err := client.send(ctx, "session/end", struct{}{}, nil); err != nil {
 			return response, brokerFailure("session close", err)
 		}
@@ -151,8 +167,12 @@ func handleHook(ctx context.Context, cfg config.Config, event agenthook.Event) (
 		}
 	}
 	if event.CanDeliver() {
-		err := response.claim(ctx, "")
-		return response, err
+		if err := response.claim(ctx, ""); err != nil {
+			return response, err
+		}
+	}
+	if event.Name == agenthook.Stop && len(response.claims) == 0 && !response.ContinueTurn {
+		response.stoppedAt = activityAt
 	}
 	return response, nil
 }

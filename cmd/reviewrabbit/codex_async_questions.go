@@ -296,7 +296,7 @@ func (q *codexAsyncQuestion) sendAnswers(ctx context.Context, socket string, ses
 			return review.QuestionResolution{}, err
 		}
 	}
-	if queueCodexFeedback(client, session, review.Feedback{ID: id, Text: text}) != "delivered" {
+	if !queueCodexFeedback(client, session, review.Feedback{ID: id, Text: text}) {
 		return review.QuestionResolution{}, errors.New("codex did not confirm the queued answer")
 	}
 	return review.QuestionResolution{Resolved: true, Forwarded: answers}, nil

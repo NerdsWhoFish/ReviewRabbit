@@ -13,6 +13,8 @@ import (
 
 	"github.com/NerdsWhoFish/ReviewRabbit/internal/agenthook"
 	"github.com/NerdsWhoFish/ReviewRabbit/internal/config"
+	"github.com/NerdsWhoFish/ReviewRabbit/internal/prompts"
+	"github.com/NerdsWhoFish/ReviewRabbit/internal/review"
 	"github.com/NerdsWhoFish/ReviewRabbit/internal/server"
 )
 
@@ -148,5 +150,60 @@ func TestRewakeBacksOffWhenClaimsFailImmediately(t *testing.T) {
 	}
 	if count := claims.Load(); count < 2 || count > 3 {
 		t.Fatalf("immediate 404s produced %d claims in 2.5s; want backoff of 1s then 2s", count)
+	}
+}
+
+func TestClaudeRewakeHandsOffFeedbackThroughTheOriginalListener(t *testing.T) {
+	root := chdirTemp(t)
+	cfg := config.Config{DataDir: filepath.Join(root, "data"), Agent: config.Agent{Socket: "sockets/agent.sock"},
+		PromptsDir: filepath.Join(root, "prompts"), TrustedProjects: []string{root}}
+	if err := (prompts.Library{Dir: cfg.PromptsDir}).Seed(); err != nil {
+		t.Fatal(err)
+	}
+	ops, cleanup := reviewOperations(cfg)
+	t.Cleanup(cleanup)
+	s, err := review.OpenService(cfg.DataDir, ops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	serveAgent(t, cfg.Agent.Socket, s.AgentAPI().ServeHTTP)
+	stop := agenthook.Event{Host: agenthook.Claude, Name: agenthook.Stop, SessionID: "original-claude-session", CWD: root}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var output, diagnostics bytes.Buffer
+	if err := runHook(ctx, cfg, stop, &output, &diagnostics); err != nil || output.String() != "{}\n" || diagnostics.Len() != 0 {
+		t.Fatalf("initial Stop: %q, %q, %v", &output, &diagnostics, err)
+	}
+	token, err := sessionToken(cfg, stop, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := s.Agent(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := s.Submit(ctx, session, review.Proposal{RequestID: "plan", Kind: "markdown", Markdown: "# Plan", Title: "Plan"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const note = "Keep the migration reversible."
+	if _, err := s.Decide(ctx, doc.ID, review.Decision{Revision: doc.Revision, Action: "feedback", Comments: []review.Comment{{Body: note}}}); err != nil {
+		t.Fatal(err)
+	}
+	output.Reset()
+	err = waitClaudeFeedback(ctx, cfg, stop, &output)
+	if exit, ok := errors.AsType[interface {
+		error
+		ExitCode() int
+	}](err); !ok || exit.ExitCode() != 2 || !strings.Contains(output.String(), "- "+note) {
+		t.Fatalf("rewake did not emit the native reminder: %q, %v", &output, err)
+	}
+	latest, err := s.Review(doc.ID)
+	if err != nil || latest.DeliveryStatus != "delivered" || latest.Status != review.Open {
+		t.Fatalf("listener did not acknowledge without changing review state: %+v, %v", latest.Summary, err)
+	}
+	if _, err := s.ClaimFeedback(ctx, session, ""); !errors.Is(err, review.ErrNotFound) {
+		t.Fatalf("listener output was still eligible for a hook claim: %v", err)
 	}
 }

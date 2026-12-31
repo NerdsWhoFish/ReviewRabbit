@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { githubSourceURL, readableState, statusTitle } from '../src/review-api.ts'
+import { deliveryTitle, githubSourceURL, readableState, statusTitle } from '../src/review-api.ts'
 import type { Status } from '../src/review-api.ts'
 
 function withPassword(value: string) {
@@ -49,4 +49,16 @@ test('statuses unknown to this build get a readable generic label', () => {
   assert.equal(statusTitle('toString' as Status), 'To string')
   assert.equal(readableState(undefined), 'Unknown')
   assert.equal(readableState('in-progress'), 'In progress')
+})
+
+test('delivery labels describe the handoff, not model receipt', () => {
+  for (const state of ['pending', 'waking', 'notified', 'claimed']) {
+    assert.equal(deliveryTitle(state), 'Waiting for agent')
+  }
+  assert.equal(deliveryTitle('claim_only'), 'Waiting for next prompt or resume')
+  assert.equal(deliveryTitle('delivered'), 'Handed off to agent host')
+  assert.equal(deliveryTitle('uncertain'), 'Handoff unconfirmed')
+  assert.equal(deliveryTitle('failed'), 'Feedback could not be handed off')
+  assert.equal(deliveryTitle('expired'), 'Feedback notice expired')
+  assert.equal(deliveryTitle('newState'), 'Feedback status unavailable')
 })

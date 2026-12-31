@@ -25,8 +25,8 @@ func (s *Service) historyRetention() time.Duration {
 	return time.Duration(days) * 24 * time.Hour
 }
 
-// PruneHistory skips active reviews, undelivered feedback, and PR files,
-// whose lifecycle belongs to the pull request progress record.
+// PruneHistory skips active reviews, open deliveries (including claim-only
+// feedback), and PR files, whose lifecycle belongs to the progress record.
 func (s *Service) PruneHistory(ctx context.Context, now time.Time) (int, error) {
 	retention := s.historyRetention()
 	if retention <= 0 {

@@ -45,6 +45,24 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
+test('delivery updates are announced separately and do not change a saved denial', async () => {
+  const denied = { ...sample, status: 'denied' as const }
+  const view = await mount(panel(denied))
+  assert.equal(view.container.querySelector('.delivery'), null)
+  for (const [deliveryStatus, label] of [
+    ['pending', 'Waiting for agent'],
+    ['claim_only', 'Waiting for next prompt or resume'],
+    ['failed', 'Feedback could not be handed off'],
+    ['uncertain', 'Handoff unconfirmed'],
+    ['delivered', 'Handed off to agent host'],
+  ]) {
+    await view.rerender(panel({ ...denied, deliveryStatus }))
+    assert.equal(view.container.querySelector('.delivery[role="status"]')?.textContent, label)
+    assert.equal(view.container.querySelector('.status-badge[role="status"]')?.textContent, 'Denied')
+  }
+  view.unmount()
+})
+
 test('approving sends the revision and the drafted comments, then clears the draft', async () => {
   const onComplete = vi.fn()
   const view = await mount(panel(sample, onComplete))

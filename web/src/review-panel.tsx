@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Annotation, Comment, Decision, Location, PRGroup, Review } from './review-api'
-import { checkStageTitle, errorMessage, githubSourceURL, post, reviewURL, statusTitle } from './review-api'
+import { checkStageTitle, deliveryTitle, errorMessage, githubSourceURL, post, reviewURL, statusTitle } from './review-api'
 import { fileSelections, lineCount } from './diff'
 import type { LineSelection } from './diff'
 import { CodeNavigation } from './code-navigation'
@@ -422,7 +422,7 @@ function FileReviewPanel(props: ReviewPanelProps) {
           {isPullRequest && <span>Local review</span>}
           {review.localChange && <span>Compared with <code>{review.localChange.base}</code> at <code>{review.localChange.mergeBase.slice(0, 12)}</code></span>}
           {pullRequestURL && <a className="review-github-link" href={pullRequestURL} target="_blank" rel="noreferrer">View pull request</a>}
-          {review.deliveryStatus && <span className="delivery" role="status">Feedback {review.deliveryStatus.replaceAll('_', ' ')}</span>}
+          {review.deliveryStatus && <span className="delivery" data-state={review.deliveryStatus} role="status">{deliveryTitle(review.deliveryStatus)}</span>}
           {(file || review.kind === 'markdown') && <button className="text-button" type="button" aria-pressed={wrapLines}
             onClick={() => onWrapLinesChange(!wrapLines)}>Wrap lines</button>}
         </div>

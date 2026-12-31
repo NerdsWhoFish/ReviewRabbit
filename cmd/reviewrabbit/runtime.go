@@ -128,8 +128,8 @@ func serve(ctx context.Context, logger *slog.Logger, cfg config.Config) error {
 		return nil
 	})
 	group.Go(func() error {
-		service.Deliver(run, func(ctx context.Context, session review.Session, feedback review.Feedback) string {
-			return wakeAgent(ctx, cfg.Agent.CodexSocket, session, feedback)
+		service.Deliver(run, func(ctx context.Context, session review.Session, request review.WakeRequest) review.WakeResult {
+			return wakeAgent(ctx, cfg.Agent.CodexSocket, session, request)
 		})
 		return nil
 	})

@@ -20,6 +20,7 @@ const (
 	deliveryPending      = "pending"
 	deliveryWaking       = "waking"
 	deliveryNotified     = "notified"
+	deliveryClaimOnly    = "claim_only"
 	deliveryClaimed      = "claimed"
 	deliveryAcknowledged = "delivered"
 	deliveryUncertain    = "uncertain"
@@ -27,6 +28,7 @@ const (
 	deliveryExpired      = "expired"
 	approvalNoticeTTL    = 5 * time.Minute
 	claimRetries         = 3
+	wakeAttempts         = 6
 )
 
 var (
@@ -50,11 +52,11 @@ func storeDelivery(tx *bolt.Tx, delivery Delivery) error {
 	return indexDelivery(tx, delivery)
 }
 
-// openDelivery reports whether a delivery can still change without an agent
-// naming it by ID. Only these records are scanned by the delivery loop.
+// Claim-only feedback stays indexed for unaddressed claims and retention,
+// but only pending feedback is eligible for automatic wake.
 func openDelivery(d Delivery) bool {
 	switch d.State {
-	case deliveryPending, deliveryNotified, deliveryWaking, deliveryClaimed:
+	case deliveryPending, deliveryNotified, deliveryClaimOnly, deliveryWaking, deliveryClaimed:
 		return true
 	}
 	return false
@@ -192,6 +194,17 @@ func (s *Service) claimOnce(ctx context.Context, session Session, id string) (Fe
 		if !sameDeliveryState(current, selected) {
 			return errDeliveryMoved
 		}
+		now := time.Now()
+		if current.expiredApprovalNotice(now) || (id == "" && (current.ReservedUntil.After(now) || s.hasWaiter(current.ReviewID))) {
+			return errDeliveryMoved
+		}
+		latest, err := get[storedReview](tx, reviews, current.ReviewID)
+		if err != nil {
+			return err
+		}
+		if !s.prReviewAllowed(latest.Review) {
+			return ErrForbidden
+		}
 		current.State, current.ClaimedAt = deliveryClaimed, time.Now().UTC()
 		current.ReservedUntil = time.Time{}
 		return saveDelivery(tx, current)
@@ -225,7 +238,7 @@ func (s *Service) WaitFeedback(ctx context.Context, session Session, wait time.D
 }
 
 func claimable(d Delivery) bool {
-	return d.State == deliveryPending || d.State == deliveryNotified
+	return d.State == deliveryPending || d.State == deliveryNotified || d.State == deliveryClaimOnly
 }
 
 func (d Delivery) approvalNotice() bool {
@@ -278,7 +291,38 @@ func saveDelivery(tx *bolt.Tx, delivery Delivery) error {
 	return saveReview(tx, review)
 }
 
-type WakeFunc func(context.Context, Session, Feedback) string
+type WakeRoute string
+
+const (
+	WakeReview   WakeRoute = "review"
+	WakePostStop WakeRoute = "post_stop"
+	WakeDetached WakeRoute = "detached"
+	wakeNoHost   WakeRoute = "claim_only"
+)
+
+type WakeResult string
+
+const (
+	WakeAccepted    WakeResult = "accepted"
+	WakeRetry       WakeResult = "safe_miss"
+	WakeDeferred    WakeResult = "deferred"
+	WakeFailed      WakeResult = "rejected"
+	WakeUnconfirmed WakeResult = "unconfirmed"
+	WakeNotified    WakeResult = "notified"
+	wakeClaimOnly   WakeResult = "claim_only"
+	wakeSuperseded  WakeResult = "superseded"
+)
+
+type WakeRequest struct {
+	Feedback
+	Route       WakeRoute
+	AllowResume bool
+	// CanSend revalidates the reservation before a native side effect. A
+	// failure after queue acceptance must not put the feedback back in flight.
+	CanSend func() bool
+}
+
+type WakeFunc func(context.Context, Session, WakeRequest) WakeResult
 
 func (s *Service) Deliver(ctx context.Context, wake WakeFunc) {
 	ticker := time.NewTicker(time.Second)
@@ -371,48 +415,107 @@ func (s *Service) warnFailure(ctx context.Context, message string, err error) {
 func (s *Service) deliverNext(ctx context.Context, wake WakeFunc) {
 	ctx, span := s.ops.Tracer.Start(ctx, "review.feedback.wake")
 	defer span.End()
-	session, delivery, body, err := s.reserveWake(ctx)
+	found, body, err := s.reserveWake(ctx)
 	if err != nil {
+		span.SetAttributes(attribute.String("reviewhatch.wake.outcome", "reserve_error"))
 		span.SetStatus(codes.Error, "")
 		s.warnFailure(ctx, "Could not reserve review feedback", err)
 		return
 	}
-	if delivery.ID == "" {
+	if found.chosen.ID == "" {
+		span.SetAttributes(attribute.String("reviewhatch.wake.outcome", "no_reservation"))
 		return
 	}
-	state := wake(ctx, session, Feedback{ID: delivery.ID, Text: body})
-	switch state {
-	case deliveryAcknowledged, deliveryNotified, deliveryFailed, deliveryUncertain, deliveryPending:
-	default:
-		state = deliveryUncertain
+	delivery := found.chosen
+	host := "other"
+	if nativeSession(found.session) {
+		host = found.session.Agent
 	}
-	if state == deliveryFailed || state == deliveryUncertain {
+	span.SetAttributes(attribute.String("reviewhatch.wake.host", host), attribute.String("reviewhatch.wake.route", string(found.route)))
+	outcome := wakeClaimOnly
+	if found.route != wakeNoHost {
+		// A detached edit's last activity can be the hook that timed out.
+		outcome = wake(ctx, found.session, WakeRequest{
+			Feedback: Feedback{ID: delivery.ID, Text: body}, Route: found.route,
+			AllowResume: found.route == WakeDetached || found.boundary.State != turnActive,
+			CanSend:     func() bool { return ctx.Err() == nil && s.wakeStillEligible(ctx, found) },
+		})
+	}
+	outcome, state, err := s.recordWakeResult(ctx, found, outcome)
+	span.SetAttributes(attribute.String("reviewhatch.wake.outcome", string(outcome)), attribute.String("reviewhatch.wake.state", state))
+	if state == deliveryFailed || state == deliveryUncertain || err != nil {
 		span.SetStatus(codes.Error, "")
 	}
-	if err := s.write(ctx, func(tx *bolt.Tx) error {
-		current, err := get[Delivery](tx, deliveries, delivery.ID)
-		if err != nil {
-			return err
-		}
-		if current.State != deliveryWaking {
-			return nil
-		}
-		current.State = state
-		if state == deliveryPending && current.Attempt >= 6 {
-			current.State = deliveryFailed
-		}
-		return saveDelivery(tx, current)
-	}); err != nil {
+	if err != nil {
 		s.warnFailure(ctx, "Could not record feedback wake result", err)
+	} else {
+		traceContext := span.SpanContext()
+		s.ops.Logger.InfoContext(ctx, "Resolved feedback wake reservation", "reviewhatch.wake.host", host,
+			"reviewhatch.wake.route", string(found.route), "reviewhatch.wake.outcome", string(outcome), "reviewhatch.wake.state", state,
+			"trace_id", traceContext.TraceID().String(), "span_id", traceContext.SpanID().String())
 	}
 	s.changed()
 }
 
+func (s *Service) recordWakeResult(ctx context.Context, found wakeCandidate, outcome WakeResult) (WakeResult, string, error) {
+	if found.route == wakeNoHost {
+		return wakeClaimOnly, deliveryClaimOnly, nil // Saved without an in-flight handoff.
+	}
+	delivery := found.chosen
+	unsent := false
+	var state string
+	switch outcome {
+	case WakeAccepted:
+		state = deliveryAcknowledged
+	case WakeNotified:
+		state = deliveryNotified
+	case WakeFailed:
+		unsent = true
+		state = deliveryFailed
+	case WakeRetry, WakeDeferred:
+		unsent = true
+		state = deliveryPending
+		if delivery.Attempt >= wakeAttempts {
+			state = deliveryClaimOnly
+		}
+	default:
+		outcome = WakeUnconfirmed
+		state = deliveryUncertain
+	}
+	err := s.write(ctx, func(tx *bolt.Tx) error {
+		current, err := get[Delivery](tx, deliveries, delivery.ID)
+		if err != nil {
+			return err
+		}
+		if !sameDeliveryState(current, delivery) {
+			return nil
+		}
+		if unsent {
+			boundary, _, err := s.wakeRoute(tx, found.session, found.review)
+			if err != nil {
+				return err
+			}
+			// A new Stop can miss its claim while this wake is in flight.
+			// Refund a confirmed non-handoff so the new boundary can wake now.
+			if boundary != found.boundary {
+				outcome, state = wakeSuperseded, deliveryPending
+				current.Attempt--
+				current.ClaimedAt = time.Time{}
+			}
+		}
+		current.State = state
+		return saveDelivery(tx, current)
+	})
+	return outcome, state, err
+}
+
 type wakeCandidate struct {
-	session Session
-	review  storedReview
-	chosen  Delivery
-	expired []Delivery
+	session  Session
+	review   storedReview
+	chosen   Delivery
+	expired  []Delivery
+	boundary turnBoundary
+	route    WakeRoute
 }
 
 // selectWake reads without a write transaction so an idle Inbox does not
@@ -448,12 +551,61 @@ func (s *Service) selectWake(now time.Time) (wakeCandidate, error) {
 				return err
 			}
 			if s.prReviewAllowed(review.Review) {
-				found.session, found.chosen, found.review = agent, item, review
+				boundary, route, err := s.wakeRoute(tx, agent, review)
+				if err != nil {
+					return err
+				}
+				found.session, found.chosen, found.review, found.boundary, found.route = agent, item, review, boundary, route
 			}
 			return nil
 		})
 	})
 	return found, err
+}
+
+func (s *Service) wakeRoute(tx *bolt.Tx, session Session, item storedReview) (turnBoundary, WakeRoute, error) {
+	if session.Agent != "codex" {
+		return turnBoundary{}, WakeReview, nil
+	}
+	boundary, err := readTurnBoundary(tx, s.sessionThreadKey(session))
+	switch {
+	case boundary.State == turnEnded || (boundary.SessionID != "" && boundary.SessionID != session.ID):
+		return boundary, wakeNoHost, err
+	case boundary.State == turnStopped:
+		return boundary, WakePostStop, err
+	case item.Kind == "edit" && item.Detached:
+		return boundary, WakeDetached, err
+	default:
+		return boundary, WakeReview, err
+	}
+}
+
+func (s *Service) wakeEligible(tx *bolt.Tx, found wakeCandidate) (bool, error) {
+	if s.hasWaiter(found.chosen.ReviewID) || !s.sessionAuthorized(found.session) {
+		return false, nil
+	}
+	item, err := get[storedReview](tx, reviews, found.chosen.ReviewID)
+	if err != nil || !s.prReviewAllowed(item.Review) {
+		return false, err
+	}
+	boundary, route, err := s.wakeRoute(tx, found.session, item)
+	return boundary == found.boundary && route == found.route, err
+}
+
+func (s *Service) wakeStillEligible(ctx context.Context, found wakeCandidate) bool {
+	eligible := false
+	err := s.db.View(func(tx *bolt.Tx) error {
+		current, err := get[Delivery](tx, deliveries, found.chosen.ID)
+		if err != nil || !sameDeliveryState(current, found.chosen) {
+			return err
+		}
+		eligible, err = s.wakeEligible(tx, found)
+		return err
+	})
+	if err != nil {
+		s.warnFailure(ctx, "Could not recheck feedback wake reservation", err)
+	}
+	return eligible
 }
 
 func (s *Service) expireApprovalNotices(ctx context.Context, observed []Delivery, now time.Time) error {
@@ -482,30 +634,32 @@ func (s *Service) expireApprovalNotices(ctx context.Context, observed []Delivery
 	return err
 }
 
-func (s *Service) reserveWake(ctx context.Context) (Session, Delivery, string, error) {
+func (s *Service) reserveWake(ctx context.Context) (wakeCandidate, string, error) {
 	if s.ops.Render == nil {
-		return Session{}, Delivery{}, "", nil
+		return wakeCandidate{}, "", nil
 	}
 	now := time.Now()
 	found, err := s.selectWake(now)
 	if err != nil {
-		return Session{}, Delivery{}, "", err
+		return wakeCandidate{}, "", err
 	}
 	if len(found.expired) > 0 {
 		if err := s.expireApprovalNotices(ctx, found.expired, now); err != nil {
-			return Session{}, Delivery{}, "", err
+			return wakeCandidate{}, "", err
 		}
 	}
 	if found.chosen.ID == "" {
-		return Session{}, Delivery{}, "", nil
+		return wakeCandidate{}, "", nil
 	}
 	chosen := found.chosen
 	event := chosen
 	event.Event = "wake"
 	var body string
-	event.Rendered, err = s.ops.Render(found.session, found.review.Review, chosen)
-	if err == nil {
-		body, err = s.ops.Render(found.session, found.review.Review, event)
+	if found.route != wakeNoHost {
+		event.Rendered, err = s.ops.Render(found.session, found.review.Review, chosen)
+		if err == nil {
+			body, err = s.ops.Render(found.session, found.review.Review, event)
+		}
 	}
 	rendered := err == nil
 	reserved := false
@@ -514,24 +668,33 @@ func (s *Service) reserveWake(ctx context.Context) (Session, Delivery, string, e
 		if err != nil {
 			return err
 		}
-		if !sameDeliveryState(current, chosen) || s.hasWaiter(current.ReviewID) {
+		if !sameDeliveryState(current, chosen) {
 			return nil
+		}
+		eligible, err := s.wakeEligible(tx, found)
+		if err != nil || !eligible {
+			return err
 		}
 		if !rendered {
 			current.ClaimedAt = now.UTC().Add(5 * time.Second)
 			current.Attempt = max(current.Attempt, 1)
 			return storeDelivery(tx, current)
 		}
-		current.State, current.ClaimedAt = deliveryWaking, now.UTC()
-		current.Attempt++
+		if found.route == wakeNoHost {
+			current.State = deliveryClaimOnly
+		} else {
+			current.State, current.ClaimedAt = deliveryWaking, now.UTC()
+			current.Attempt++
+		}
 		chosen = current
 		reserved = true
 		return saveDelivery(tx, current)
 	})
 	if err != nil || !reserved {
-		return Session{}, Delivery{}, "", err
+		return wakeCandidate{}, "", err
 	}
-	return found.session, chosen, body, nil
+	found.chosen = chosen
+	return found, body, nil
 }
 
 // failureKind maps an internal error to a bounded label that is safe to log

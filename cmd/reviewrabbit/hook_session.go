@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/NerdsWhoFish/ReviewRabbit/internal/agenthook"
 	"github.com/NerdsWhoFish/ReviewRabbit/internal/config"
@@ -24,6 +25,11 @@ import (
 const transcriptTitleWindow = 1 << 20
 
 func registerHook(ctx context.Context, client agentClient, event agenthook.Event, root string) error {
+	return registerHookActivity(ctx, client, event, root, time.Time{})
+}
+
+func registerHookActivity(ctx context.Context, client agentClient, event agenthook.Event, root string, at time.Time) error {
+	client.activityAt = at
 	kind := string(event.Host)
 	capabilities := []string{"edit", "annotations", "active_feedback"}
 	if event.Host == agenthook.Codex {

@@ -23,7 +23,8 @@ type codexRPC struct {
 }
 
 type codexRPCError struct {
-	Code int `json:"code"`
+	Code    int    `json:"code"`
+	Message string `json:"message"`
 }
 
 func (*codexRPCError) Error() string {
@@ -60,6 +61,9 @@ func (c *codexRPC) call(method string, params any, result any) error {
 			continue
 		}
 		if response.Error != nil {
+			if len(response.Result) != 0 || response.Error.Message == "" {
+				return errors.New("codex app server returned a malformed error")
+			}
 			return response.Error
 		}
 		if len(response.Result) == 0 {
@@ -72,18 +76,55 @@ func (c *codexRPC) call(method string, params any, result any) error {
 	}
 }
 
-func wakeAgent(ctx context.Context, socket string, session review.Session, feedback review.Feedback) string {
+func wakeAgent(ctx context.Context, socket string, session review.Session, request review.WakeRequest) review.WakeResult {
 	if session.Agent != "codex" {
-		return "failed"
+		return review.WakeFailed
 	}
 	deadline, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	client, err := connectCodex(deadline, socket)
 	if err != nil {
-		return "pending"
+		return review.WakeRetry
 	}
 	defer func() { _ = client.conn.CloseNow() }()
-	return queueCodexFeedback(client, session, feedback)
+	thread, err := client.readThread(session)
+	if errors.Is(err, errCodexThreadMismatch) {
+		return review.WakeFailed
+	}
+	if err != nil {
+		return review.WakeRetry
+	}
+	switch thread.Status.Type {
+	case "idle":
+	case "notLoaded":
+		// A different runtime can hold the active thread while the daemon
+		// sees only its saved state. Do not cold-resume over newer activity.
+		if !request.AllowResume {
+			return review.WakeDeferred
+		}
+	case "active":
+		if request.Route == review.WakePostStop {
+			return review.WakeDeferred
+		}
+	default:
+		return review.WakeDeferred
+	}
+	if !request.CanSend() {
+		return review.WakeDeferred
+	}
+	if deadline.Err() != nil {
+		return review.WakeRetry
+	}
+	if result := enqueueCodexFeedback(client, thread.ID, request.Feedback); result != review.WakeAccepted {
+		return result
+	}
+	if thread.Status.Type == "notLoaded" {
+		var resumed struct{ Thread codexThread }
+		if !request.CanSend() || client.resumeInto(thread.ID, nil, &resumed) != nil || !resumed.Thread.matches(session) {
+			return review.WakeUnconfirmed
+		}
+	}
+	return review.WakeAccepted
 }
 
 func connectCodex(ctx context.Context, socket string) (*codexRPC, error) {
@@ -149,12 +190,22 @@ func (c *codexRPC) readThread(session review.Session) (codexThread, error) {
 	if err != nil {
 		return codexThread{}, err
 	}
-	root, err := filepath.EvalSymlinks(lookup.Thread.CWD)
-	relative, relErr := filepath.Rel(session.Root, root)
-	if err != nil || relErr != nil || !filepath.IsLocal(relative) || !filepath.IsAbs(lookup.Thread.CWD) || lookup.Thread.ID != session.NativeID {
+	if lookup.Thread.ID == "" || lookup.Thread.CWD == "" {
+		return codexThread{}, errors.New("codex app server did not return a thread identity")
+	}
+	if !lookup.Thread.matches(session) {
 		return codexThread{}, errCodexThreadMismatch
 	}
 	return lookup.Thread, nil
+}
+
+func (t codexThread) matches(session review.Session) bool {
+	if t.ID != session.NativeID || !filepath.IsAbs(t.CWD) {
+		return false
+	}
+	root, err := filepath.EvalSymlinks(t.CWD)
+	relative, relErr := filepath.Rel(session.Root, root)
+	return err == nil && relErr == nil && filepath.IsLocal(relative)
 }
 
 func codexTitle(ctx context.Context, socket string, session review.Session) (string, error) {
@@ -181,21 +232,26 @@ func codexTitle(ctx context.Context, socket string, session review.Session) (str
 // resume subscribes to a thread. Codex replays the thread's pending server
 // requests before it answers, so observe is the only place to catch them.
 func (c *codexRPC) resume(threadID string, observe func(questionRPCMessage)) error {
-	c.observe = observe
-	defer func() { c.observe = nil }()
-	return c.call("thread/resume", map[string]any{"threadId": threadID, "excludeTurns": true}, nil)
+	return c.resumeInto(threadID, observe, nil)
 }
 
-func queueCodexFeedback(client *codexRPC, session review.Session, feedback review.Feedback) string {
+func (c *codexRPC) resumeInto(threadID string, observe func(questionRPCMessage), result any) error {
+	c.observe = observe
+	defer func() { c.observe = nil }()
+	return c.call("thread/resume", map[string]any{"threadId": threadID, "excludeTurns": true}, result)
+}
+
+func queueCodexFeedback(client *codexRPC, session review.Session, feedback review.Feedback) bool {
 	thread, err := client.readThread(session)
-	if errors.Is(err, errCodexThreadMismatch) {
-		return "failed"
+	if err != nil || enqueueCodexFeedback(client, thread.ID, feedback) != review.WakeAccepted {
+		return false
 	}
-	if err != nil {
-		return "pending"
-	}
+	return thread.Status.Type != "notLoaded" || client.resume(thread.ID, nil) == nil
+}
+
+func enqueueCodexFeedback(client *codexRPC, threadID string, feedback review.Feedback) review.WakeResult {
 	request := map[string]any{
-		"threadId": session.NativeID, "clientUserMessageId": feedback.ID,
+		"threadId": threadID, "clientUserMessageId": feedback.ID,
 		"input": []map[string]any{{"type": "text", "text": feedback.Text, "text_elements": []any{}}},
 	}
 	var queued struct {
@@ -207,17 +263,17 @@ func queueCodexFeedback(client *codexRPC, session review.Session, feedback revie
 	if err := client.call("thread/queue/add", request, &queued); err != nil {
 		var rejected *codexRPCError
 		if errors.As(err, &rejected) {
-			return "pending"
+			switch rejected.Code {
+			case -32600, -32601, -32602, -32001: // Codex rejects a full inbound queue before dispatch.
+				return review.WakeRetry
+			}
 		}
-		return "uncertain"
+		// Codex can return an internal error while constructing the reply to
+		// an item it already enqueued. Only explicit request rejects are safe.
+		return review.WakeUnconfirmed
 	}
 	if queued.Submission.ID == "" || queued.Submission.ClientMessageID != feedback.ID {
-		return "uncertain"
+		return review.WakeUnconfirmed
 	}
-	if thread.Status.Type == "notLoaded" {
-		if client.resume(session.NativeID, nil) != nil {
-			return "uncertain"
-		}
-	}
-	return "delivered"
+	return review.WakeAccepted
 }

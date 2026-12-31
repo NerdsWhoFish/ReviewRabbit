@@ -12,6 +12,7 @@ import (
 )
 
 func relayClaudeQuestion(ctx context.Context, cfg config.Config, event agenthook.Event) hookResponse {
+	activityAt := time.Now().UTC()
 	input, prompts := claudeQuestionInput(event.ToolInput)
 	if len(prompts) == 0 || event.ToolUseID == "" {
 		return hookResponse{}
@@ -27,7 +28,7 @@ func relayClaudeQuestion(ctx context.Context, cfg config.Config, event agenthook
 	client := newAgentClient(cfg.Agent.Socket, token)
 	registerCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	if err := registerHook(registerCtx, client, event, root); err != nil {
+	if err := registerHookActivity(registerCtx, client, event, root, activityAt); err != nil {
 		return hookResponse{}
 	}
 	body, err := json.Marshal(review.ClaudeQuestionCall{ToolUseID: event.ToolUseID, Prompts: prompts})

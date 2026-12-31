@@ -47,7 +47,9 @@ Merge the shown entries into the trusted project's `.codex/hooks.json`. Review a
 }
 ```
 
-ReviewRabbit previews native `apply_patch` input. Denials and lint findings can reach a waiting tool call. Later feedback can be picked up at hook boundaries or sent through the app server to the matching native thread. Delivered means the agent hook acknowledged receipt or the app server accepted the rendered feedback.
+ReviewRabbit previews native `apply_patch` input. Denials and lint findings can reach a waiting tool call. `Stop` can also return feedback before the turn ends. After a turn finishes, ReviewRabbit checks the matching thread and workspace on the configured daemon and can queue the actual review notes into the idle conversation. A saved, unloaded thread can be resumed after the daemon confirms the queue entry. ReviewRabbit does not force a turn or bypass a paused queue.
+
+If safe automatic attempts cannot hand off the notes, the original session can collect them on a later hook, such as a prompt or resume. **Handed off to agent host** means the hook emitted the feedback or the native queue accepted it and any needed resume succeeded. It does not mean the agent read it. **Handoff unconfirmed** means ReviewRabbit cannot safely send it again automatically. The verdict remains saved in either case.
 
 Multiple update sections for the same file run in patch order. The Inbox shows one diff from the original file to the final result. If the hook cannot preview an edit, the denial gives the reason. For a context mismatch, reread the file and check later sections against the earlier edits. A broker failure identifies whether session registration or review submission failed. If submission timed out, check the Inbox for the pending review.
 
@@ -86,7 +88,7 @@ ReviewRabbit checks the native thread title in the background after Codex hooks 
 
 ## Claude Code
 
-Merge these entries into the trusted project's `.claude/settings.json`. Use Claude Code 2.1.295 or newer for `onFailure`. The asynchronous hooks wait in the original running session. When feedback becomes available, they return the rendered prompt using Claude's `asyncRewake` mechanism. The next `Stop` re-arms the listener. Claude CLI authentication is required to verify live turns.
+Merge these entries into the trusted project's `.claude/settings.json`. Use Claude Code 2.1.295 or newer for `onFailure`. The asynchronous hooks wait in the original running session. When feedback becomes available, they return the rendered prompt using Claude's `asyncRewake` mechanism. The next `Stop` re-arms the listener. Without a listener, the original session can claim feedback on a later prompt or resume. ReviewRabbit does not launch Claude. Hook fixtures verify the reminder output, not receipt in a live Claude turn.
 
 ```json
 {
@@ -287,6 +289,7 @@ Use HTTP over the configured Unix socket, normally `~/.config/reviewrabbit/data/
 | `/session/mode` | `{"mode":"blocking"}` or `{"mode":"non-blocking"}` for the authenticated session |
 | `/session/start` | `{}` to show the authenticated session before its first Inbox item. Returns its public `sessionId` for Inbox links. |
 | `/session/end` | `{}` to close the authenticated session |
+| `/session/stop` | Native hooks only: `{"activityAt":"<RFC3339 timestamp>"}` after a Stop that did not request continuation. Matches the hook's native activity registration. |
 | `/reviews` | Unique `requestId` and `kind`. Use `url` for `github-pr`. Use `title`, `files` or `markdown`, and optional `comments` and `subagent` for `edit` or `markdown`. |
 | `/reviews/{id}/applied` | `revision` and Boolean `applied`, with optional `files` (each a reviewed `path` and Boolean `applied`) and `inputChanged` when the tool input changed after review. A broker that rejects the optional fields with HTTP 400 receives the two required fields again. |
 | `/reviews/{id}/annotations` | `revision` and `comments` |
@@ -299,4 +302,4 @@ When reporting file outcomes, include each reviewed path once. The Inbox shows w
 
 On repeat registration, omit `nativeTitle` if the host did not report its current title. Send an empty string when the host confirms the session has no native title. The initial `name` remains the fallback.
 
-Claim feedback in the originating session. A claim returns `id` and the rendered `text`. Acknowledge only after handing off the text to that session. Keep the acknowledgement ID for retries. A lost confirmation is shown as uncertain and requires reconciliation. An adapter without a wake capability can claim at its supported lifecycle callbacks.
+Claim feedback in the originating session. A claim returns `id` and the rendered `text`. Acknowledge only after handing off the text to that session. Keep the acknowledgement ID for retries. A lost confirmation is shown as unconfirmed and requires reconciliation. An adapter without a wake capability can claim at its supported lifecycle callbacks. Native hooks use the optional `ReviewRabbit-Activity-At` header on registration, start, and end to keep old Stop reports from superseding fresh activity.
