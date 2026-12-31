@@ -89,13 +89,15 @@ type storedReview struct {
 	ReviewerBatch *reviewerBatch      `json:"reviewerBatch,omitempty"`
 	ApplyMembers  []nativeApplyMember `json:"applyMembers,omitempty"`
 	QueueOwned    bool                `json:"queueOwned,omitempty"`
+	DraftSends    map[string]string   `json:"draftSends,omitempty"`
+	PRSuperseded  bool                `json:"prSuperseded,omitempty"`
 }
 
 type Service struct {
 	db              *bolt.DB
 	ops             Operations
 	mu              sync.Mutex
-	waiters         map[string]context.Context
+	waiters         map[string]reviewWaiter
 	events          chan struct{}
 	browserStreams  int
 	lastBrowserOpen time.Time
@@ -141,7 +143,7 @@ func OpenService(directory string, ops Operations) (*Service, error) {
 	if ops.RecentActivityLimit != nil {
 		recentLimit = max(0, *ops.RecentActivityLimit)
 	}
-	s := &Service{db: db, ops: ops, waiters: map[string]context.Context{}, events: make(chan struct{}), recentLimit: recentLimit}
+	s := &Service{db: db, ops: ops, waiters: map[string]reviewWaiter{}, events: make(chan struct{}), recentLimit: recentLimit}
 	s.tasks.bySession = make(map[string]taskSnapshot)
 	if ops.LookupCodexTitle != nil {
 		s.titleQueue = make(chan Session, 32)
@@ -509,6 +511,14 @@ func (s *Service) visibleReview(tx *bolt.Tx, id string) (storedReview, error) {
 	}
 	if !s.pathsAllowed(session, item.Scope, item.Files) {
 		return storedReview{}, ErrForbidden
+	}
+	for i := range item.HumanDrafts {
+		note := &item.HumanDrafts[i]
+		if note.Version == "" {
+			// Drafts written by older brokers still need a stable compare token.
+			data, _ := json.Marshal(note.Comment)
+			note.Version = tokenDigest(string(data))
+		}
 	}
 	return item, nil
 }

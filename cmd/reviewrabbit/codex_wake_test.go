@@ -26,6 +26,7 @@ type codexWakeRPC struct {
 	Method string `json:"method"`
 	Params struct {
 		ThreadID        string `json:"threadId"`
+		ExpectedTurnID  string `json:"expectedTurnId"`
 		ClientMessageID string `json:"clientUserMessageId"`
 		ExcludeTurns    *bool  `json:"excludeTurns"`
 		IncludeTurns    *bool  `json:"includeTurns"`

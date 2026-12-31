@@ -3,7 +3,7 @@ import type { ThemeSettings } from './appearance'
 
 export type Side = 'old' | 'new'
 export type Mode = 'blocking' | 'non-blocking'
-export type Decision = 'approve' | 'request_changes' | 'feedback' | 'ask_agent'
+export type Decision = 'approve' | 'request_changes' | 'feedback'
 
 const checkStages = {
   queued: 'Queued',
@@ -138,6 +138,8 @@ export interface Annotation extends Comment {
   sourceUrl?: string
   threadId?: string
   originalLocation?: string
+  sentDraftId?: string
+  deliveryStatus?: string
 }
 
 export interface Finding {
@@ -185,7 +187,8 @@ export interface Review extends Item {
   answerStatus?: 'awaiting_confirmation'
   questionReplies?: QuestionReply[]
   annotations: Annotation[]
-  humanDrafts?: (Comment & { id: string })[]
+  humanDrafts?: (Comment & { id: string; version?: string })[]
+  draftSequence?: number
   findings: Finding[]
 }
 

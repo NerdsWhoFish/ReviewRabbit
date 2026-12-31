@@ -198,6 +198,53 @@ func TestReviewWorkflowExportsSanitizedTrace(t *testing.T) {
 		t.Fatal("an empty scan attempted a wake")
 		return WakeFailed
 	})
+	if err := s.SetMode(t.Context(), session.ID, Blocking); err != nil {
+		t.Fatal(err)
+	}
+	postNativeFixture(t, s, "sessions", token, time.Now(), registration, http.StatusOK)
+	held := testProposal()
+	held.RequestID, held.NativeTurnID, held.ReserveFeedback = "held-edit", "private-fixture-turn", true
+	heldJSON, err := json.Marshal(held)
+	if err != nil {
+		t.Fatal(err)
+	}
+	heldContext, endHeld := context.WithCancel(t.Context())
+	defer endHeld()
+	heldRequest := httptest.NewRequest(http.MethodPost, "/agent/v1/reviews", bytes.NewReader(heldJSON)).WithContext(heldContext)
+	heldRequest.Header = planRequest.Header.Clone()
+	heldDone := make(chan struct{})
+	go func() {
+		defer close(heldDone)
+		agentAPI.ServeHTTP(httptest.NewRecorder(), heldRequest)
+	}()
+	pending := awaitReview(t, s, session.ID, Pending)
+	note, err := s.saveHumanDraft(t.Context(), pending.ID, pending.Revision, "private-fixture-draft", &Comment{Body: "private-fixture question"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendInput, err := json.Marshal(draftNoteSend{Revision: pending.Revision, ID: note.Note.ID, Version: note.Note.Version})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendRequest := httptest.NewRequest(http.MethodPost, "http://localhost/api/reviews/"+pending.ID+"/draft-note/send", bytes.NewReader(sendInput))
+	sendRequest.Header.Set("Origin", "http://localhost")
+	sendResponse := httptest.NewRecorder()
+	diag.Handler(s.Browser(http.NotFoundHandler(), BrowserAccess{})).ServeHTTP(sendResponse, sendRequest)
+	if sendResponse.Code != http.StatusOK {
+		t.Fatalf("draft send: %d %s", sendResponse.Code, sendResponse.Body)
+	}
+	s.deliverNext(t.Context(), func(_ context.Context, _ Session, request WakeRequest) WakeResult {
+		wakeIDs = append(wakeIDs, request.ID)
+		if request.Route != WakeHeld || request.HeldTurnID != held.NativeTurnID || !request.CanSend() {
+			t.Errorf("unexpected question wake route %s", request.Route)
+		}
+		return WakeAccepted
+	})
+	endHeld()
+	<-heldDone
+	if err := s.SetMode(t.Context(), session.ID, NonBlocking); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.setReviewerSelection(t.Context(), session.ID, reviewerSelection{Name: "private-fixture", Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -267,6 +314,12 @@ func TestReviewWorkflowExportsSanitizedTrace(t *testing.T) {
 								t.Errorf("unexpected wake attributes: %v", attrs)
 							}
 						}
+						if outcome == "accepted" && attrs["reviewhatch.wake.route"] == "held_question" {
+							if attrs["reviewhatch.wake.host"] != "codex" || attrs["reviewhatch.wake.state"] != "delivered" {
+								t.Errorf("unexpected held question wake attributes: %v", attrs)
+							}
+							outcome = "held_accepted"
+						}
 						wakeSpans[outcome] = span.TraceId
 					}
 					if span.Name == "review.intake" || span.Name == "review.lint" {
@@ -278,7 +331,7 @@ func TestReviewWorkflowExportsSanitizedTrace(t *testing.T) {
 			}
 		}
 	}
-	for _, outcome := range []string{"no_reservation", "safe_miss", "unconfirmed"} {
+	for _, outcome := range []string{"no_reservation", "safe_miss", "unconfirmed", "held_accepted"} {
 		if len(wakeSpans[outcome]) == 0 {
 			t.Errorf("missing wake outcome %s", outcome)
 		}
@@ -297,17 +350,26 @@ func TestReviewWorkflowExportsSanitizedTrace(t *testing.T) {
 		for _, resource := range result.ResourceLogs {
 			for _, scope := range resource.ScopeLogs {
 				for _, record := range scope.LogRecords {
+					var outcome, route string
 					for _, attr := range record.Attributes {
-						if attr.Key == "reviewhatch.wake.outcome" {
-							outcome := attr.Value.GetStringValue()
-							correlated[outcome] = len(record.TraceId) > 0 && bytes.Equal(record.TraceId, wakeSpans[outcome])
+						switch attr.Key {
+						case "reviewhatch.wake.outcome":
+							outcome = attr.Value.GetStringValue()
+						case "reviewhatch.wake.route":
+							route = attr.Value.GetStringValue()
 						}
+					}
+					if outcome == "accepted" && route == "held_question" {
+						outcome = "held_accepted"
+					}
+					if outcome != "" {
+						correlated[outcome] = len(record.TraceId) > 0 && bytes.Equal(record.TraceId, wakeSpans[outcome])
 					}
 				}
 			}
 		}
 	}
-	if !correlated["safe_miss"] || !correlated["unconfirmed"] {
+	if !correlated["safe_miss"] || !correlated["unconfirmed"] || !correlated["held_accepted"] {
 		t.Errorf("missing wake trace/log correlation: %v", correlated)
 	}
 	for _, name := range []string{
@@ -317,6 +379,7 @@ func TestReviewWorkflowExportsSanitizedTrace(t *testing.T) {
 		"POST /agent/v1/session/mode", "review.session.mode",
 		"POST /agent/v1/session/start", "review.session.start",
 		"POST /api/sessions/{id}/close", "POST /agent/v1/session/end", "review.session.close",
+		"POST /api/reviews/{id}/draft-note/send", "review.human_draft.send",
 		"review.agent_review.selection", "review.agent_review.assignment", "review.agent_review.turn", "review.agent_review.verdict",
 	} {
 		if !found[name] {

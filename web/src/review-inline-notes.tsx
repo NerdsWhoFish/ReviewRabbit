@@ -1,12 +1,13 @@
 import { createContext, useContext, useEffect } from 'react'
 import type { ReactNode, RefObject } from 'react'
 import type { Annotation, Comment, Location } from './review-api'
-import { githubSourceURL } from './review-api'
+import { deliveryTitle, githubSourceURL } from './review-api'
 import { commentDisplayLocation } from './review-comment-range'
 import { ProviderMark } from './provider-mark'
 
 export interface Draft extends Comment {
   id: string
+  version?: string
 }
 
 export interface Editor {
@@ -14,12 +15,13 @@ export interface Editor {
   body: string
   endLine?: number
   id?: string
+  original?: Comment
   pivot?: number
   pickingEnd?: boolean
 }
 
 // Rows see where the editor is, not its text, so typing skips them.
-export type EditorAnchor = Omit<Editor, 'body'>
+export type EditorAnchor = Omit<Editor, 'body' | 'original'>
 
 export interface NoteActions {
   drafts: readonly Draft[]
@@ -32,6 +34,9 @@ export interface NoteActions {
   select: (location: Location, endLine?: number) => void
   edit: (draft: Draft) => void
   remove: (id: string) => void
+  send?: (draft: Draft) => void
+  sending?: string | null
+  sendErrors?: ReadonlyMap<string, string>
 }
 
 type EditorProps = Parameters<typeof CommentEditor>[0]
@@ -81,11 +86,13 @@ export function AnnotationCard({ note, sessionAgent, draft, select, children }: 
         {note.author === 'agent' && <ProviderMark agent={sessionAgent} />}
         {source ? <a href={source} target="_blank" rel="noreferrer" aria-label={`Open GitHub comment by ${author}`}>{author}</a> : author}
         {draft && ' · Draft'}
+        {note.sentDraftId && note.deliveryStatus && ' · Sent to agent'}
         {start && select && <> · <button type="button" className="annotation-anchor" aria-label={'Select ' + anchorText(note)}
           onClick={() => select(start, note.endLine)}>{side} {lines}</button></>}
       </span>
       {note.originalLocation && <p className="annotation-location">{note.originalLocation}</p>}
       <p>{note.body}</p>
+      {note.deliveryStatus && <small className="delivery" data-state={note.deliveryStatus} role="status">{deliveryTitle(note.deliveryStatus)}</small>}
       {children}
     </div>
   )
@@ -110,12 +117,17 @@ export function PostedNotes({ annotations, sessionAgent, select }: {
 }
 
 export function DraftNote({ draft, notes }: { draft: Draft; notes: NoteActions }) {
+  const sending = notes.sending === draft.id
+  const error = notes.sendErrors?.get(draft.id)
   return (
     <AnnotationCard note={{ ...draft, author: 'human' }} draft select={notes.select}>
       {notes.canComment && <div className="draft-controls">
-        <button type="button" className="text-button" disabled={notes.locked} onClick={() => notes.edit(draft)}>Edit</button>
-        <button type="button" className="text-button" disabled={notes.locked} onClick={() => notes.remove(draft.id)}>Remove</button>
+        <button type="button" className="text-button" disabled={notes.locked || sending} onClick={() => notes.edit(draft)}>Edit</button>
+        <button type="button" className="text-button" disabled={notes.locked || sending} onClick={() => notes.remove(draft.id)}>Remove</button>
+        {notes.send && <button type="button" className="text-button" disabled={notes.locked || Boolean(notes.sending)}
+          onClick={() => notes.send?.(draft)}>{sending ? 'Sending…' : 'Send to agent'}</button>}
       </div>}
+      {error && <p className="notice" role="alert">{error}</p>}
     </AnnotationCard>
   )
 }

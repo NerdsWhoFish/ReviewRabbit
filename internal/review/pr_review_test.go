@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/NerdsWhoFish/ReviewRabbit/internal/prsource"
+	bolt "go.etcd.io/bbolt"
 )
 
 const pullRequestFixtureURL = "https://github.com/owner/repo/pull/7"
@@ -49,10 +51,15 @@ func awaitPRDetails(t *testing.T, s *Service, id string, done func(Review) bool)
 
 func TestPRQuestionKeepsFilePending(t *testing.T) {
 	file := prsource.File{Path: "review.go", Identity: "review", After: new("package review\n\nfunc run() {}\n")}
+	var allowed atomic.Bool
+	allowed.Store(true)
 	s, err := OpenService(filepath.Join(t.TempDir(), "db"), Operations{
-		AuthorizeRoot: filepath.Abs,
+		AuthorizeRoot:      filepath.Abs,
+		AuthorizePrivatePR: func(string, string) bool { return allowed.Load() },
 		LoadPR: func(context.Context, string) (prsource.Revision, error) {
-			return prFixture("a", file), nil
+			revision := prFixture("a", file)
+			revision.Private = true
+			return revision, nil
 		},
 		Render: func(_ Session, _ Review, delivery Delivery) (string, error) {
 			if delivery.Event != PRQuestionEvent || len(delivery.Comments) != 1 {
@@ -74,17 +81,25 @@ func TestPRQuestionKeepsFilePending(t *testing.T) {
 	if err := s.Annotate(owner, item.ID, item.Revision, []Comment{{Body: "Agent walkthrough"}}); err != nil {
 		t.Fatal(err)
 	}
-	question := Decision{Revision: item.Revision, Action: "ask_agent", Comments: []Comment{
-		{Path: file.Path, Side: "new", Line: 2, EndLine: 3, Body: "When does this run?"},
+	question := draftNoteSend{Revision: item.Revision, ID: "pr-question", Comment: &Comment{
+		Path: file.Path, Side: "new", Line: 2, EndLine: 3, Body: "When does this run?",
 	}}
-	if _, err := s.Decide(t.Context(), item.ID, Decision{Revision: item.Revision, Action: question.Action}); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("empty question: %v", err)
-	}
-	asked, err := s.Decide(t.Context(), item.ID, question)
-	if err != nil || asked.Status != Pending || asked.Reason != "" || asked.DeliveryStatus != deliveryPending ||
-		len(asked.Annotations) != 2 || asked.Annotations[1].Author != "human" || asked.Annotations[1].Comment != question.Comments[0] {
+	postDraftFixture(t, s, item.ID, "/draft-note/send", draftFixtureOrigin,
+		draftNoteSend{Revision: item.Revision, ID: question.ID}, http.StatusBadRequest)
+	sent := sendDraftFixture(t, s, item.ID, question)
+	postDraftFixture(t, s, item.ID, "/decision", draftFixtureOrigin,
+		Decision{Revision: item.Revision, Action: "request_changes", Drafts: []HumanDraftNote{{ID: question.ID, Comment: *question.Comment}}}, http.StatusConflict)
+	asked, err := s.Review(item.ID)
+	if err != nil || asked.Status != Pending || asked.Reason != "" || asked.DeliveryStatus != "" ||
+		len(asked.Annotations) != 2 || asked.Annotations[1] != sent || sent.Author != "human" || sent.Comment != *question.Comment {
 		t.Fatalf("question changed file disposition or lost the annotation: %+v, %v", asked, err)
 	}
+	allowed.Store(false)
+	postDraftFixture(t, s, item.ID, "/draft-note/send", draftFixtureOrigin, question, http.StatusForbidden)
+	if _, err := s.ClaimFeedback(t.Context(), owner, ""); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("question escaped revoked PR access: %v", err)
+	}
+	allowed.Store(true)
 	refreshed, err := s.SubmitPR(t.Context(), owner, localPRRequest("refresh"))
 	if err != nil || len(refreshed.Carried) != 0 || len(refreshed.Files) != 1 || refreshed.Files[0].ID != item.ID {
 		t.Fatalf("question changed persisted PR progress: %+v, %v", refreshed, err)
@@ -93,15 +108,207 @@ func TestPRQuestionKeepsFilePending(t *testing.T) {
 	if err != nil || approved.Status != Approved {
 		t.Fatalf("approve after asking: %v, %v", approved.Status, err)
 	}
-	if _, err := s.Decide(t.Context(), item.ID, question); !errors.Is(err, ErrConflict) {
-		t.Fatalf("question after completion: %v", err)
+	if receipt := sendDraftFixture(t, s, item.ID, question); receipt != sent {
+		t.Fatalf("retry after approval changed the question: %+v", receipt)
 	}
+	postDraftFixture(t, s, item.ID, "/draft-note/send", draftFixtureOrigin,
+		draftNoteSend{Revision: item.Revision, ID: "new-after-approval", Comment: question.Comment}, http.StatusConflict)
 	if _, err := s.ClaimFeedback(t.Context(), other, ""); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("question was claimable by another agent: %v", err)
 	}
 	feedback, err := s.ClaimFeedback(t.Context(), owner, "")
-	if err != nil || feedback.Text != question.Comments[0].Body {
+	if err != nil || feedback.Text != question.Comment.Body {
 		t.Fatalf("claim question after approval: %+v, %v", feedback, err)
+	}
+	if _, err := s.SubmitPR(t.Context(), other, localPRRequest("new-owner")); err != nil {
+		t.Fatal(err)
+	}
+	postDraftFixture(t, s, item.ID, "/draft-note/send", draftFixtureOrigin, question, http.StatusConflict)
+}
+
+func TestPRSupersessionFailsOnlyConfirmedUnsentQuestions(t *testing.T) {
+	for result, want := range map[WakeResult]string{WakeDeferred: deliveryFailed, WakeRetry: deliveryFailed, WakeNotified: deliveryFailed,
+		WakeAccepted: deliveryAcknowledged, WakeUnconfirmed: deliveryUncertain} {
+		t.Run(string(result), func(t *testing.T) {
+			var source atomic.Pointer[prsource.Revision]
+			file := prsource.File{Path: "review.go", Identity: "original-file", After: new("original\n")}
+			source.Store(new(prFixture("c", file)))
+			s := newReviewerTestService(t, Operations{
+				LoadPR: func(context.Context, string) (prsource.Revision, error) { return *source.Load(), nil },
+				Render: renderStopFixture,
+			})
+			owner := newTestAgent(t, s, "a")
+			opened, err := s.SubmitPR(t.Context(), owner, localPRRequest("open"))
+			if err != nil || len(opened.Files) != 1 {
+				t.Fatalf("open: %+v, %v", opened, err)
+			}
+			item := opened.Files[0]
+			send := func(id string) Annotation {
+				return sendDraftFixture(t, s, item.ID, draftNoteSend{Revision: item.Revision, ID: id, Comment: &Comment{Body: "Question " + id}})
+			}
+			claimedNote := send("claimed")
+			claimed, err := s.ClaimFeedback(t.Context(), owner, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			inFlight := send("in-flight")
+			reservation, _, err := s.reserveWake(t.Context())
+			if err != nil || reservation.chosen.AnnotationID != inFlight.ID {
+				t.Fatalf("reservation: %+v, %v", reservation.chosen, err)
+			}
+			pending, claimOnly := send("pending"), send("claim-only")
+			if err := s.db.Update(func(tx *bolt.Tx) error {
+				return eachOpenDelivery(tx, func(d Delivery) error {
+					if d.AnnotationID == claimOnly.ID {
+						d.State = deliveryClaimOnly
+						return saveDelivery(tx, d)
+					}
+					return nil
+				})
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			refreshed, err := s.SubmitPR(t.Context(), owner, localPRRequest("same-snapshot"))
+			if err != nil || len(refreshed.Files) != 1 || refreshed.Files[0].ID != item.ID || !s.wakeStillEligible(t.Context(), reservation) {
+				t.Fatalf("same-snapshot refresh superseded question: %+v, %v", refreshed, err)
+			}
+			file.Identity, file.After = "new-file", new("replacement\n")
+			source.Store(new(prFixture("d", file)))
+			replacement, err := s.SubmitPR(t.Context(), owner, localPRRequest("replace"))
+			if err != nil || len(replacement.Files) != 1 || replacement.Files[0].ID == item.ID || s.wakeStillEligible(t.Context(), reservation) {
+				t.Fatalf("replacement did not supersede the old file: %+v, %v", replacement, err)
+			}
+			detail, err := s.Review(item.ID)
+			if err != nil || detail.Status != Stale || len(detail.Annotations) != 4 || detail.Annotations[1].DeliveryStatus != deliveryWaking {
+				t.Fatalf("replacement clobbered an in-flight wake: %+v, %v", detail, err)
+			}
+			if _, state, err := s.recordWakeResult(t.Context(), reservation, result); err != nil || state != want {
+				t.Fatalf("superseded wake result: %q, %v", state, err)
+			}
+			detail, err = s.Review(item.ID)
+			states := map[string]string{claimedNote.ID: deliveryClaimed, inFlight.ID: want, pending.ID: deliveryFailed, claimOnly.ID: deliveryFailed}
+			if err != nil || detail.DeliveryStatus != "" {
+				t.Fatalf("question changed the file verdict status: %+v, %v", detail, err)
+			}
+			for _, note := range detail.Annotations {
+				if note.DeliveryStatus != states[note.ID] {
+					t.Errorf("question %s: got %q, want %q", note.SentDraftID, note.DeliveryStatus, states[note.ID])
+				}
+			}
+			if err := s.db.View(func(tx *bolt.Tx) error {
+				if tx.Bucket(openDeliveries).Get([]byte(claimed.ID)) == nil {
+					t.Error("supersession removed an outstanding claim")
+				}
+				return tx.Bucket(openDeliveries).ForEach(func(id, _ []byte) error {
+					if string(id) != claimed.ID {
+						t.Errorf("superseded question is still in the open index: %s", id)
+					}
+					return nil
+				})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.AckFeedback(owner, claimed.ID, deliveryAcknowledged); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestPRRefreshSettlesUnsentQuestionsOnCarriedVerdict(t *testing.T) {
+	var source atomic.Pointer[prsource.Revision]
+	file := prsource.File{Path: "review.go", Identity: "unchanged", After: new("original\n")}
+	source.Store(new(prFixture("c", file)))
+	s := newReviewerTestService(t, Operations{
+		LoadPR: func(context.Context, string) (prsource.Revision, error) { return *source.Load(), nil },
+		Render: renderStopFixture,
+	})
+	owner := newTestAgent(t, s, "a")
+	opened, err := s.SubmitPR(t.Context(), owner, localPRRequest("open"))
+	if err != nil || len(opened.Files) != 1 {
+		t.Fatalf("open: %+v, %v", opened, err)
+	}
+	item := opened.Files[0]
+	send := func(id string) Annotation {
+		return sendDraftFixture(t, s, item.ID, draftNoteSend{Revision: item.Revision, ID: id, Comment: &Comment{Body: "Question " + id}})
+	}
+	reserve := func(note Annotation) wakeCandidate {
+		t.Helper()
+		wake, _, err := s.reserveWake(t.Context())
+		if err != nil || wake.chosen.AnnotationID != note.ID {
+			t.Fatalf("reserve %s: %+v, %v", note.SentDraftID, wake.chosen, err)
+		}
+		return wake
+	}
+	accepted := send("accepted")
+	if _, _, err := s.recordWakeResult(t.Context(), reserve(accepted), WakeAccepted); err != nil {
+		t.Fatal(err)
+	}
+	uncertain := send("uncertain")
+	if _, _, err := s.recordWakeResult(t.Context(), reserve(uncertain), WakeUnconfirmed); err != nil {
+		t.Fatal(err)
+	}
+	inFlight := send("in-flight")
+	wake := reserve(inFlight)
+	pending := send("pending")
+	if _, err := s.Decide(t.Context(), item.ID, Decision{Revision: item.Revision, Action: "approve"}); err != nil {
+		t.Fatal(err)
+	}
+	refresh := func(requestID string) Review {
+		t.Helper()
+		refreshed, err := s.SubmitPR(t.Context(), owner, localPRRequest(requestID))
+		if err != nil || len(refreshed.Carried) != 1 || refreshed.Carried[0].ID != item.ID || refreshed.Carried[0].Status != Approved {
+			t.Fatalf("did not carry the unchanged verdict: %+v, %v", refreshed, err)
+		}
+		detail, err := s.Review(item.ID)
+		if err != nil || detail.Status != Approved || detail.Revision != item.Revision || detail.DeliveryStatus != deliveryPending || len(detail.Annotations) != 4 {
+			t.Fatalf("refresh changed the verdict or its feedback: %+v, %v", detail, err)
+		}
+		return detail
+	}
+	checkStates := func(detail Review, waking, waiting string) {
+		t.Helper()
+		want := map[string]string{accepted.ID: deliveryAcknowledged, uncertain.ID: deliveryUncertain, inFlight.ID: waking, pending.ID: waiting}
+		for _, note := range detail.Annotations {
+			if note.DeliveryStatus != want[note.ID] {
+				t.Errorf("question %s: got %q, want %q", note.SentDraftID, note.DeliveryStatus, want[note.ID])
+			}
+		}
+	}
+	checkStates(refresh("same-snapshot"), deliveryWaking, deliveryPending)
+	if !s.wakeStillEligible(t.Context(), wake) {
+		t.Fatal("same-snapshot refresh invalidated the existing wake")
+	}
+	source.Store(new(prFixture("d", file)))
+	checkStates(refresh("new-snapshot"), deliveryWaking, deliveryFailed)
+	if s.wakeStillEligible(t.Context(), wake) {
+		t.Fatal("refresh authorized old-snapshot feedback on the carried verdict")
+	}
+	if _, state, err := s.recordWakeResult(t.Context(), wake, WakeRetry); err != nil || state != deliveryFailed {
+		t.Fatalf("confirmed miss revived old-snapshot feedback: %q, %v", state, err)
+	}
+	detail, err := s.Review(item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkStates(detail, deliveryFailed, deliveryFailed)
+	if err := s.db.View(func(tx *bolt.Tx) error {
+		var open int
+		err := tx.Bucket(openDeliveries).ForEach(func(key, _ []byte) error {
+			open++
+			delivery, err := get[Delivery](tx, deliveries, string(key))
+			if delivery.Event != "feedback" || delivery.ReviewID != item.ID {
+				t.Errorf("unexpected open delivery after refresh: %+v", delivery)
+			}
+			return err
+		})
+		if open != 1 {
+			t.Errorf("expected only verdict feedback in the open index, got %d", open)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -193,7 +400,7 @@ func TestPullRequestResumeAndRecoverCheckpoint(t *testing.T) {
 	}
 	for _, expectation := range []struct {
 		session Session
-		body string
+		body    string
 	}{{first, "first decision"}, {second, "second decision"}} {
 		feedback, err := s.ClaimFeedback(t.Context(), expectation.session, "")
 		if err != nil || feedback.Text != expectation.body {
@@ -209,7 +416,7 @@ func TestPullRequestDiscussionAndToolsStayAdvisory(t *testing.T) {
 	var failDiscussion atomic.Bool
 	ops := Operations{
 		AuthorizeRoot: filepath.Abs,
-		LoadPR: func(context.Context, string) (prsource.Revision, error) { return revision, nil },
+		LoadPR:        func(context.Context, string) (prsource.Revision, error) { return revision, nil },
 		LoadPRDiscussion: func(context.Context, prsource.Revision) ([]prsource.Note, error) {
 			if failDiscussion.Load() {
 				return nil, errors.New("discussion unavailable")

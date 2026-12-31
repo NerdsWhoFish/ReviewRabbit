@@ -241,7 +241,14 @@ func (s *Service) begin(ctx context.Context, session Session, p Proposal) (store
 	// edit until check() moves it out of Linting.
 	if err == nil && isNew && item.Kind == "edit" {
 		s.mu.Lock()
-		s.waiters[item.ID] = ctx
+		waiter := reviewWaiter{ctx: ctx}
+		if !p.fromEditQueue && p.ReserveFeedback && nativeSession(session) {
+			waiter.owner, waiter.credential = session.ID, session.Credential
+			if validLabel(p.NativeTurnID, 180) {
+				waiter.turnID = p.NativeTurnID
+			}
+		}
+		s.waiters[item.ID] = waiter
 		s.mu.Unlock()
 	}
 	if err == nil && carriedNotes > 0 {
@@ -398,6 +405,11 @@ func (s *Service) setEditCheckStage(ctx context.Context, id, stage string) error
 }
 
 func (s *Service) Decide(ctx context.Context, id string, verdict Decision) (Review, error) {
+	switch verdict.Action {
+	case "approve", "request_changes", "feedback":
+	default:
+		return Review{}, ErrInvalid
+	}
 	ctx, span := s.ops.Tracer.Start(ctx, "review.decide")
 	defer span.End()
 	if verdict.Action == "approve" {
@@ -424,20 +436,18 @@ func (s *Service) Decide(ctx context.Context, id string, verdict Decision) (Revi
 		if item.Revision != verdict.Revision {
 			return ErrConflict
 		}
-		if item.AgentReviewPending && (verdict.Action == "approve" || verdict.Action == "request_changes" || verdict.Action == "ask_agent") {
+		if item.AgentReviewPending && (verdict.Action == "approve" || verdict.Action == "request_changes") {
 			return errAgentReviewPending
 		}
-		if verdict.Action == "request_changes" && len(verdict.Comments) == 0 &&
-			(item.Kind != "edit" || len(humanDraftComments(item.Review))+len(deniedReviewerComments(item.AgentReviews)) == 0) {
-			return errRequestChangesNeedsNote
-		}
-		if item.PullRequest != nil && verdict.Action == "ask_agent" {
-			span.SetAttributes(attribute.String("reviewhatch.action", PRQuestionEvent))
-		}
-		if err := addAnnotations(&item.Review, "human", verdict.Comments); err != nil {
+		if err := recordDecisionDrafts(&item.Review, &verdict); err != nil {
 			return err
 		}
-		consumeHumanDrafts(&item.Review, verdict.Comments)
+		if verdict.Action == "request_changes" && len(verdict.Comments) == 0 {
+			legacyDrafts := verdict.Drafts == nil && len(item.HumanDrafts) > 0
+			if item.Kind != "edit" || (!legacyDrafts && len(deniedReviewerComments(item.AgentReviews)) == 0) {
+				return errRequestChangesNeedsNote
+			}
+		}
 		if item.PullRequest != nil {
 			prKey, err = s.decidePR(tx, &item, verdict)
 			return err
@@ -446,7 +456,7 @@ func (s *Service) Decide(ctx context.Context, id string, verdict Decision) (Revi
 			return decideLocalChange(tx, &item, verdict)
 		}
 		if item.Kind == "edit" {
-			return s.decideEdit(ctx, tx, &item, verdict)
+			return s.decideEdit(tx, &item, verdict)
 		}
 		return decideMarkdown(tx, &item, verdict)
 	})
@@ -461,7 +471,7 @@ func (s *Service) Decide(ctx context.Context, id string, verdict Decision) (Revi
 	return item.Review, err
 }
 
-func (s *Service) decideEdit(ctx context.Context, tx *bolt.Tx, item *storedReview, decision Decision) error {
+func (s *Service) decideEdit(tx *bolt.Tx, item *storedReview, decision Decision) error {
 	event := ""
 	switch decision.Action {
 	case "approve", "request_changes":
@@ -490,25 +500,15 @@ func (s *Service) decideEdit(ctx context.Context, tx *bolt.Tx, item *storedRevie
 			return ErrInvalid
 		}
 		event = "feedback"
-	case "ask_agent":
-		if item.Status != Pending {
-			return ErrConflict
-		}
-		if len(decision.Comments) == 0 {
-			return ErrInvalid
-		}
-		// Return the edit hook so the same turn can answer.
-		item.Detached = true
-		item.Reason = "The agent can answer your question. This edit is still awaiting a decision."
-		event = EditQuestionEvent
-		trace.SpanFromContext(ctx).SetAttributes(attribute.String("reviewhatch.action", event))
 	default:
 		return ErrInvalid
 	}
 	if event != "" {
 		comments := decision.Comments
 		if event == "request_changes" {
-			comments = append(comments, humanDraftComments(item.Review)...)
+			if decision.Drafts == nil {
+				comments = append(comments, humanDraftComments(item.Review)...)
+			}
 			comments = append(comments, deniedReviewerComments(item.AgentReviews)...)
 		}
 		if err := queueFeedback(tx, &item.Review, event, comments); err != nil {
@@ -531,7 +531,7 @@ func decideMarkdown(tx *bolt.Tx, item *storedReview, decision Decision) error {
 			return err
 		}
 		return saveReviewDecision(tx, *item)
-	case "approve", "request_changes", "ask_agent":
+	case "approve", "request_changes":
 		return ErrConflict
 	default:
 		return ErrInvalid
@@ -560,11 +560,6 @@ func decideLocalChange(tx *bolt.Tx, item *storedReview, decision Decision) error
 		item.Status = Approved
 	case "request_changes":
 		item.Status = Denied
-	case "ask_agent":
-		if len(decision.Comments) == 0 {
-			return ErrInvalid
-		}
-		event = LocalChangeQuestionEvent
 	default:
 		return ErrInvalid
 	}
@@ -612,7 +607,7 @@ func (s *Service) handoff(ctx context.Context, session Session, current Review, 
 		var selected Delivery
 		err = eachOpenDelivery(tx, func(delivery Delivery) error {
 			if delivery.ReviewID == item.ID && delivery.State == "pending" &&
-				(delivery.Event == "lint_issue" || delivery.Event == LSPCheckEvent || delivery.Event == "request_changes" || delivery.Event == "operational" || delivery.Event == EditQuestionEvent) &&
+				(delivery.Event == "lint_issue" || delivery.Event == LSPCheckEvent || delivery.Event == "request_changes" || delivery.Event == "operational") &&
 				(selected.ID == "" || delivery.CreatedAt.Before(selected.CreatedAt)) {
 				selected = delivery
 			}
@@ -637,11 +632,27 @@ func (s *Service) handoff(ctx context.Context, session Session, current Review, 
 const detachedReviewReason = "The agent stopped waiting for this edit. You can finish the review and send the decision as feedback."
 const detachedApprovalReason = "The agent stopped waiting. The approval is recorded and the original edit stayed blocked."
 
-func (s *Service) waiterActive(id string) bool {
+type reviewWaiter struct {
+	ctx        context.Context
+	owner      string
+	credential string
+	turnID     string
+}
+
+func (w reviewWaiter) active() bool { return w.ctx != nil && w.ctx.Err() == nil }
+
+func (w reviewWaiter) nativeFor(session Session) bool {
+	return w.active() && w.owner == session.ID && w.credential == session.Credential
+}
+
+func (s *Service) reviewWaiter(id string) reviewWaiter {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	waiter := s.waiters[id]
-	return waiter != nil && waiter.Err() == nil
+	return s.waiters[id]
+}
+
+func (s *Service) waiterActive(id string) bool {
+	return s.reviewWaiter(id).active()
 }
 
 func (s *Service) endWait(ctx context.Context, id string) {

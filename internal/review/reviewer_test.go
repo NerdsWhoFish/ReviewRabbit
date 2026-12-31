@@ -269,9 +269,12 @@ func TestNonBlockingAgentReviewerDenialRetainsNotesAndPreventsWrite(t *testing.T
 	default:
 	}
 	note := Comment{Body: "Also check the empty input case."}
-	if err := s.saveHumanDraft(t.Context(), pending.ID, pending.Revision, "note", &note); err != nil {
+	if _, err := s.saveHumanDraft(t.Context(), pending.ID, pending.Revision, "note", &note); err != nil {
 		t.Fatal(err)
 	}
+	postDraftFixture(t, s, pending.ID, "/draft-note/send", draftFixtureOrigin, draftNoteSend{
+		Revision: pending.Revision, ID: "note", Version: "unused",
+	}, http.StatusConflict)
 	close(deny)
 	result := <-submitted
 	if result.err != nil || result.verdict.Released || result.verdict.Status != Denied || result.verdict.FeedbackID == "" {

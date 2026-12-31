@@ -94,6 +94,19 @@ func wakeAgent(ctx context.Context, socket string, session review.Session, reque
 	if err != nil {
 		return review.WakeRetry
 	}
+	if request.Route == review.WakeHeld {
+		if thread.Status.Type != "active" || request.HeldTurnID == "" {
+			return review.WakeDeferred
+		}
+		allowed := request.CanSend()
+		if deadline.Err() != nil {
+			return review.WakeRetry
+		}
+		if !allowed {
+			return review.WakeDeferred
+		}
+		return steerCodexFeedback(client, thread.ID, request.HeldTurnID, request.Feedback)
+	}
 	switch thread.Status.Type {
 	case "idle":
 	case "notLoaded":
@@ -261,19 +274,42 @@ func enqueueCodexFeedback(client *codexRPC, threadID string, feedback review.Fee
 		} `json:"queuedSubmission"`
 	}
 	if err := client.call("thread/queue/add", request, &queued); err != nil {
-		var rejected *codexRPCError
-		if errors.As(err, &rejected) {
-			switch rejected.Code {
-			case -32600, -32601, -32602, -32001: // Codex rejects a full inbound queue before dispatch.
-				return review.WakeRetry
-			}
-		}
-		// Codex can return an internal error while constructing the reply to
-		// an item it already enqueued. Only explicit request rejects are safe.
-		return review.WakeUnconfirmed
+		return codexSendFailure(err)
 	}
 	if queued.Submission.ID == "" || queued.Submission.ClientMessageID != feedback.ID {
 		return review.WakeUnconfirmed
 	}
 	return review.WakeAccepted
+}
+
+func steerCodexFeedback(client *codexRPC, threadID, turnID string, feedback review.Feedback) review.WakeResult {
+	var response struct {
+		TurnID string `json:"turnId"`
+	}
+	if err := client.call("turn/steer", codexSteerInput(threadID, turnID, feedback), &response); err != nil {
+		return codexSendFailure(err)
+	}
+	if response.TurnID != turnID {
+		return review.WakeUnconfirmed
+	}
+	return review.WakeAccepted
+}
+
+func codexSteerInput(threadID, turnID string, feedback review.Feedback) map[string]any {
+	return map[string]any{
+		"threadId": threadID, "expectedTurnId": turnID, "clientUserMessageId": feedback.ID,
+		"input": []map[string]any{{"type": "text", "text": feedback.Text, "text_elements": []any{}}},
+	}
+}
+
+func codexSendFailure(err error) review.WakeResult {
+	var rejected *codexRPCError
+	if errors.As(err, &rejected) {
+		switch rejected.Code {
+		case -32600, -32601, -32602, -32001: // Codex rejects a full inbound queue before dispatch.
+			return review.WakeRetry
+		}
+	}
+	// An internal error can occur after dispatch. Only explicit request rejects are safe to retry.
+	return review.WakeUnconfirmed
 }

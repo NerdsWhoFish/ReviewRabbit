@@ -99,6 +99,8 @@ type Annotation struct {
 	SourceURL        string `json:"sourceUrl,omitempty"`
 	ThreadID         string `json:"threadId,omitempty"`
 	OriginalLocation string `json:"originalLocation,omitempty"`
+	SentDraftID      string `json:"sentDraftId,omitempty"`
+	DeliveryStatus   string `json:"deliveryStatus,omitempty"`
 	Comment
 }
 
@@ -141,6 +143,7 @@ type Review struct {
 	Markdown        string           `json:"markdown,omitempty"`
 	Annotations     []Annotation     `json:"annotations"`
 	HumanDrafts     []HumanDraftNote `json:"humanDrafts,omitempty"`
+	DraftSequence   uint64           `json:"draftSequence,omitempty"`
 	Findings        []Finding        `json:"findings"`
 	Questions       []QuestionPrompt `json:"questions,omitempty"`
 	QuestionReplies []QuestionReply  `json:"questionReplies,omitempty"`
@@ -205,9 +208,10 @@ type Proposal struct {
 }
 
 type Decision struct {
-	Revision string    `json:"revision"`
-	Action   string    `json:"action"`
-	Comments []Comment `json:"comments,omitempty"`
+	Revision string           `json:"revision"`
+	Action   string           `json:"action"`
+	Comments []Comment        `json:"comments,omitempty"`
+	Drafts   []HumanDraftNote `json:"drafts,omitempty"`
 }
 
 type Verdict struct {
@@ -236,6 +240,7 @@ type Delivery struct {
 	ID            string    `json:"id"`
 	SessionID     string    `json:"sessionId"`
 	ReviewID      string    `json:"reviewId"`
+	AnnotationID  string    `json:"annotationId,omitempty"`
 	Event         string    `json:"event"`
 	State         string    `json:"state"`
 	Comments      []Comment `json:"comments,omitempty"`
