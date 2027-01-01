@@ -3,8 +3,12 @@ package review
 import (
 	"context"
 	"errors"
+	"net/http"
 	"path/filepath"
 	"testing"
+	"time"
+
+	bolt "go.etcd.io/bbolt"
 )
 
 func TestLocalChangeNeedsApprovalAndMatchingCommittedContents(t *testing.T) {
@@ -55,6 +59,124 @@ func TestLocalChangeNeedsApprovalAndMatchingCommittedContents(t *testing.T) {
 	check(false, false)
 	if err := service.ReportApply(owner, created.ID, created.Revision, true); !errors.Is(err, ErrConflict) {
 		t.Fatalf("full-change review released a patch: %v", err)
+	}
+}
+
+func TestLocalChangeSendsOnlyOneDraftOnTheFrozenChange(t *testing.T) {
+	s := newReviewerTestService(t, Operations{
+		LoadLocalChange: func(context.Context, Session, string) (LocalChangeSet, error) {
+			return LocalChangeSet{Base: "main", MergeBase: "base", Committed: true, Files: testProposal().Files}, nil
+		},
+		Render: func(_ Session, _ Review, d Delivery) (string, error) {
+			if d.Event != LocalChangeQuestionEvent || len(d.Comments) != 1 {
+				return "", errors.New("expected one local change question")
+			}
+			return d.Comments[0].Body, nil
+		},
+	})
+	owner := newTestAgent(t, s, "a")
+	item, err := s.SubmitLocalChange(t.Context(), owner, LocalChangeRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := draftNoteSend{Revision: item.Revision, ID: "tab-note", Comment: &Comment{Path: "one.go", Side: "new", Line: 99, Body: "What is this?"}}
+	postDraftFixture(t, s, item.ID, "/draft-note/send", draftFixtureOrigin, input, http.StatusBadRequest)
+	input.Comment.Line = 1
+	sent := sendDraftFixture(t, s, item.ID, input)
+	if sent.Comment != *input.Comment || sent.DeliveryStatus != deliveryPending {
+		t.Fatalf("incorrect pinned comment: %+v", sent)
+	}
+	postDraftFixture(t, s, item.ID, "/decision", draftFixtureOrigin,
+		Decision{Revision: item.Revision, Action: "request_changes", Drafts: []HumanDraftNote{{ID: input.ID, Comment: *input.Comment}}}, http.StatusConflict)
+	input.Comment.Body = "Did you mean something else?"
+	postDraftFixture(t, s, item.ID, "/draft-note/send", draftFixtureOrigin, input, http.StatusConflict)
+	feedback, err := s.ClaimFeedback(t.Context(), owner, "")
+	if err != nil || feedback.Text != "What is this?" {
+		t.Fatalf("claim changed the question: %+v, %v", feedback, err)
+	}
+	if _, err := s.ClaimFeedback(t.Context(), owner, ""); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("duplicate question: %v", err)
+	}
+	status, err := s.LocalChangeStatus(t.Context(), owner, item.ID)
+	if err != nil || status.Status != Pending || status.ReadyToPublish {
+		t.Fatalf("sending a question authorized publication: %+v, %v", status, err)
+	}
+}
+
+func TestQuestionClaimAgesOutWithoutReplayAndAllowsLateAck(t *testing.T) {
+	s := newReviewerTestService(t, Operations{
+		LoadLocalChange: func(context.Context, Session, string) (LocalChangeSet, error) {
+			return LocalChangeSet{Base: "main", MergeBase: "base", Files: testProposal().Files}, nil
+		},
+		Render: renderStopFixture,
+	})
+	owner, other := newTestAgent(t, s, "a"), newTestAgent(t, s, "b")
+	item, err := s.SubmitLocalChange(t.Context(), owner, LocalChangeRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim := func() Feedback {
+		t.Helper()
+		feedback, err := s.ClaimFeedback(t.Context(), owner, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return feedback
+	}
+	question := draftNoteSend{Revision: item.Revision, ID: "lost-ack", Comment: &Comment{Body: "Did the hook get this?"}}
+	sent := sendDraftFixture(t, s, item.ID, question)
+	lostAck := claim()
+	question.ID = "fresh-claim"
+	sendDraftFixture(t, s, item.ID, question)
+	fresh := claim()
+	_, err = s.Decide(t.Context(), item.ID, Decision{Revision: item.Revision, Action: "request_changes", Comments: []Comment{{Body: "Fix the regression."}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyClaim := claim()
+	if err := s.db.Update(func(tx *bolt.Tx) error {
+		for _, id := range []string{lostAck.ID, legacyClaim.ID} {
+			d, err := get[Delivery](tx, deliveries, id)
+			if err != nil {
+				return err
+			}
+			d.ClaimedAt = time.Now().Add(-3 * time.Minute)
+			if err := storeDelivery(tx, d); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.deliverNext(t.Context(), func(context.Context, Session, WakeRequest) WakeResult {
+		t.Error("claim timed out into a wakeable delivery")
+		return WakeUnconfirmed
+	})
+	if err := s.db.View(func(tx *bolt.Tx) error {
+		for id, want := range map[string]string{lostAck.ID: deliveryUncertain, fresh.ID: deliveryClaimed, legacyClaim.ID: deliveryClaimed} {
+			d, err := get[Delivery](tx, deliveries, id)
+			if err != nil || d.State != want || (tx.Bucket(openDeliveries).Get([]byte(id)) != nil) != (want == deliveryClaimed) {
+				t.Errorf("after sweep: %q want %q, %v", d.State, want, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ClaimFeedback(t.Context(), owner, lostAck.ID); !errors.Is(err, ErrConflict) {
+		t.Fatalf("timed-out claim replayed: %v", err)
+	}
+	if err := s.AckFeedback(other, lostAck.ID, deliveryAcknowledged); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("another session acknowledged the claim: %v", err)
+	}
+	if err := s.AckFeedback(owner, lostAck.ID, deliveryAcknowledged); err != nil {
+		t.Fatal(err)
+	}
+	detail, err := s.Review(item.ID)
+	if err != nil || detail.Status != Denied || detail.DeliveryStatus != deliveryClaimed || len(detail.Annotations) != 3 ||
+		detail.Annotations[0].ID != sent.ID || detail.Annotations[0].DeliveryStatus != deliveryAcknowledged {
+		t.Fatalf("late ack did not restore the sent card's handoff: %+v, %v", detail, err)
 	}
 }
 

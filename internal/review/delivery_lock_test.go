@@ -82,7 +82,7 @@ func TestIdleWakeLoopDoesNotWrite(t *testing.T) {
 	}
 	before := writes()
 	for range 5 {
-		s.deliverNext(t.Context(), func(context.Context, Session, Feedback) string {
+		s.deliverNext(t.Context(), func(context.Context, Session, WakeRequest) WakeResult {
 			t.Error("an idle Inbox woke an agent")
 			return ""
 		})

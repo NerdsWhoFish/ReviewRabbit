@@ -11,6 +11,6 @@ Use the line gutter to comment on an addition or removal. To annotate a range, d
 
 ## Ask a question, request changes, or approve
 
-Use **Request changes** to reject a held edit with feedback, or **Approve with notes** to release it and send your comments. **Send to agent** lets you ask a question during a blocking review. The waiting tool ends so the agent can reply, and applying the edit later requires a fresh proposal.
+Use **Request changes** to reject a held edit with feedback, or **Approve with notes** to release it and send your comments. To ask a question without deciding the write, choose **Send to agent** on one draft card. Other notes stay drafts and the write stays held. The question's card shows its own handoff status.
 
 For a released or applied edit, reopen the exact revision from recent activity and choose **Send feedback**. Drafts survive refreshes in the same browser tab.

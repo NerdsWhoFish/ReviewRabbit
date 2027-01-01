@@ -98,6 +98,7 @@ func carryDetachedNotes(tx *bolt.Tx, item *Review) (int, error) {
 		}
 		seen[key] = true
 		note.ID = rand.Text()
+		note.SentDraftID, note.DeliveryStatus = "", ""
 		item.Annotations = append(item.Annotations, note)
 	}
 	for _, note := range source.HumanDrafts {

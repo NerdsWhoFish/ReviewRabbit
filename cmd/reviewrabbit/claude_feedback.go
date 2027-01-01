@@ -51,7 +51,7 @@ func waitClaudeFeedback(ctx context.Context, cfg config.Config, event agenthook.
 		started := time.Now()
 		poll, cancel := context.WithTimeout(ctx, rewakePollSeconds*time.Second+agentCallTimeout)
 		var feedback review.Feedback
-		err := client.held().send(poll, "feedback/claim", map[string]int{"waitSeconds": rewakePollSeconds}, &feedback)
+		err := client.held().send(poll, "feedback/claim", map[string]any{"waitSeconds": rewakePollSeconds, "rewake": true}, &feedback)
 		cancel()
 		if err == nil {
 			return emitRewake(ctx, client, output, feedback)

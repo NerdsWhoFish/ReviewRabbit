@@ -89,13 +89,15 @@ type storedReview struct {
 	ReviewerBatch *reviewerBatch      `json:"reviewerBatch,omitempty"`
 	ApplyMembers  []nativeApplyMember `json:"applyMembers,omitempty"`
 	QueueOwned    bool                `json:"queueOwned,omitempty"`
+	DraftSends    map[string]string   `json:"draftSends,omitempty"`
+	PRSuperseded  bool                `json:"prSuperseded,omitempty"`
 }
 
 type Service struct {
 	db              *bolt.DB
 	ops             Operations
 	mu              sync.Mutex
-	waiters         map[string]context.Context
+	waiters         map[string]reviewWaiter
 	events          chan struct{}
 	browserStreams  int
 	lastBrowserOpen time.Time
@@ -141,7 +143,7 @@ func OpenService(directory string, ops Operations) (*Service, error) {
 	if ops.RecentActivityLimit != nil {
 		recentLimit = max(0, *ops.RecentActivityLimit)
 	}
-	s := &Service{db: db, ops: ops, waiters: map[string]context.Context{}, events: make(chan struct{}), recentLimit: recentLimit}
+	s := &Service{db: db, ops: ops, waiters: map[string]reviewWaiter{}, events: make(chan struct{}), recentLimit: recentLimit}
 	s.tasks.bySession = make(map[string]taskSnapshot)
 	if ops.LookupCodexTitle != nil {
 		s.titleQueue = make(chan Session, 32)
@@ -279,10 +281,10 @@ func validLabel(value string, max int) bool {
 }
 
 func (s *Service) Register(token string, data Registration) (Session, error) {
-	return s.register(context.Background(), token, data)
+	return s.register(context.Background(), token, data, time.Time{})
 }
 
-func (s *Service) register(ctx context.Context, token string, data Registration) (Session, error) {
+func (s *Service) register(ctx context.Context, token string, data Registration, activityAt time.Time) (Session, error) {
 	if len(token) < 32 || len(token) > 128 || !validLabel(data.Agent, 48) || !validLabel(data.Name, 160) ||
 		!validLabel(data.NativeID, 180) || len(data.Capabilities) > 32 || s.ops.AuthorizeRoot == nil {
 		return Session{}, ErrInvalid
@@ -316,6 +318,9 @@ func (s *Service) register(ctx context.Context, token string, data Registration)
 	if !s.sessionAuthorized(candidate) {
 		return Session{}, ErrForbidden
 	}
+	if !activityAt.IsZero() && !nativeSession(candidate) {
+		return Session{}, ErrInvalid
+	}
 	key := tokenDigest(data.Agent + "\x00" + data.NativeID + "\x00" + root)
 	var session Session
 	visibleChange := false
@@ -330,6 +335,9 @@ func (s *Service) register(ctx context.Context, token string, data Registration)
 				return err
 			}
 			if session.Credential == digest {
+				if err := s.observeActivity(tx, session, activityAt); err != nil {
+					return err
+				}
 				if data.NativeTitle != nil && session.NativeTitle != title {
 					before := session.displayName()
 					session.NativeTitle = title
@@ -374,6 +382,9 @@ func (s *Service) register(ctx context.Context, token string, data Registration)
 		if err := put(tx, sessionKeys, key, session.ID); err != nil {
 			return err
 		}
+		if err := s.observeActivity(tx, session, activityAt); err != nil {
+			return err
+		}
 		visibleChange = true
 		return put(tx, credentials, digest, session.ID)
 	})
@@ -395,7 +406,7 @@ func (s *Service) register(ctx context.Context, token string, data Registration)
 }
 
 func (s *Service) sessionAuthorized(session Session) bool {
-	if session.Agent == "codex" || session.Agent == "claude" {
+	if nativeSession(session) {
 		return s.ops.AuthenticateNative != nil && s.ops.AuthenticateNative(session)
 	}
 	return true
@@ -500,6 +511,14 @@ func (s *Service) visibleReview(tx *bolt.Tx, id string) (storedReview, error) {
 	}
 	if !s.pathsAllowed(session, item.Scope, item.Files) {
 		return storedReview{}, ErrForbidden
+	}
+	for i := range item.HumanDrafts {
+		note := &item.HumanDrafts[i]
+		if note.Version == "" {
+			// Drafts written by older brokers still need a stable compare token.
+			data, _ := json.Marshal(note.Comment)
+			note.Version = tokenDigest(string(data))
+		}
 	}
 	return item, nil
 }

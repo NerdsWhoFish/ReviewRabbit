@@ -70,6 +70,7 @@ func TestPRInboxGroupsFilesAndPersistsDismissal(t *testing.T) {
 		t.Fatalf("open the next file: %+v, %v", review, err)
 	}
 	revision := review.PullRequest.DismissalRevision
+	question := sendDraftFixture(t, s, second.ID, draftNoteSend{Revision: second.Revision, ID: "pending-question", Comment: &Comment{Body: "Why this change?"}})
 	browser := s.Browser(http.NotFoundHandler(), BrowserAccess{})
 	post := func(origin, revision string, want int) {
 		t.Helper()
@@ -125,6 +126,13 @@ func TestPRInboxGroupsFilesAndPersistsDismissal(t *testing.T) {
 	}
 	if err := resumed.dismissPR(t.Context(), first.ID, revision); !errors.Is(err, ErrConflict) {
 		t.Fatalf("stale tab dismissed the replacement import: %v", err)
+	}
+	history, err := resumed.Review(second.ID)
+	if err != nil || len(history.Annotations) != 1 || history.Annotations[0] != question {
+		t.Fatalf("same-snapshot reopen terminally changed the old question: %+v, %v", history.Annotations, err)
+	}
+	if _, err := resumed.ClaimFeedback(t.Context(), owner, ""); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("same-snapshot reopen exposed an old question: %v", err)
 	}
 	if inbox, err := resumed.Inbox(); err != nil || len(inbox.Reviews) != 1 ||
 		inbox.Reviews[0].PRGroup.Pending != 2 || len(inbox.Reviews[0].PRGroup.Files) != 3 {

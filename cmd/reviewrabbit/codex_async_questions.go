@@ -284,10 +284,7 @@ func (q *codexAsyncQuestion) sendAnswers(ctx context.Context, socket string, ses
 	sum := sha256.Sum256([]byte(q.threadID + "\x00" + q.call.TurnID + "\x00" + q.call.ToolUseID))
 	id := hex.EncodeToString(sum[:16])
 	if thread.Status.Type == "active" {
-		err := client.call("turn/steer", map[string]any{
-			"threadId": q.threadID, "expectedTurnId": q.call.TurnID, "clientUserMessageId": id,
-			"input": []map[string]any{{"type": "text", "text": text, "text_elements": []any{}}},
-		}, nil)
+		err := client.call("turn/steer", codexSteerInput(q.threadID, q.call.TurnID, review.Feedback{ID: id, Text: text}), nil)
 		if err == nil {
 			return review.QuestionResolution{Resolved: true, Forwarded: answers}, nil
 		}
@@ -296,7 +293,7 @@ func (q *codexAsyncQuestion) sendAnswers(ctx context.Context, socket string, ses
 			return review.QuestionResolution{}, err
 		}
 	}
-	if queueCodexFeedback(client, session, review.Feedback{ID: id, Text: text}) != "delivered" {
+	if !queueCodexFeedback(client, session, review.Feedback{ID: id, Text: text}) {
 		return review.QuestionResolution{}, errors.New("codex did not confirm the queued answer")
 	}
 	return review.QuestionResolution{Resolved: true, Forwarded: answers}, nil

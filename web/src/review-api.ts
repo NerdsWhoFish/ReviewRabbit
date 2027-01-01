@@ -3,7 +3,7 @@ import type { ThemeSettings } from './appearance'
 
 export type Side = 'old' | 'new'
 export type Mode = 'blocking' | 'non-blocking'
-export type Decision = 'approve' | 'request_changes' | 'feedback' | 'ask_agent'
+export type Decision = 'approve' | 'request_changes' | 'feedback'
 
 const checkStages = {
   queued: 'Queued',
@@ -138,6 +138,8 @@ export interface Annotation extends Comment {
   sourceUrl?: string
   threadId?: string
   originalLocation?: string
+  sentDraftId?: string
+  deliveryStatus?: string
 }
 
 export interface Finding {
@@ -185,7 +187,8 @@ export interface Review extends Item {
   answerStatus?: 'awaiting_confirmation'
   questionReplies?: QuestionReply[]
   annotations: Annotation[]
-  humanDrafts?: (Comment & { id: string })[]
+  humanDrafts?: (Comment & { id: string; version?: string })[]
+  draftSequence?: number
   findings: Finding[]
 }
 
@@ -232,6 +235,21 @@ export function statusTitle(status: Status, check?: Item['check'], kind?: Item['
     if (check === 'failed') return 'Check failed'
   }
   return Object.hasOwn(statuses, status) ? statuses[status] : readableState(status)
+}
+
+export function deliveryTitle(state: string): string {
+  switch (state) {
+    case 'pending':
+    case 'waking':
+    case 'notified':
+    case 'claimed': return 'Waiting for agent'
+    case 'claim_only': return 'Waiting for next prompt or resume'
+    case 'delivered': return 'Handed off to agent host'
+    case 'uncertain': return 'Handoff unconfirmed'
+    case 'failed': return 'Feedback could not be handed off'
+    case 'expired': return 'Feedback notice expired'
+    default: return 'Feedback status unavailable'
+  }
 }
 
 // Newer brokers can send states this build does not know yet.

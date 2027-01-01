@@ -221,12 +221,12 @@ func TestDetachedApprovalNoticeDelivery(t *testing.T) {
 				}
 			}
 			woken := false
-			s.deliverNext(ctx, func(_ context.Context, session Session, feedback Feedback) string {
+			s.deliverNext(ctx, func(_ context.Context, session Session, feedback WakeRequest) WakeResult {
 				woken = true
 				if session.ID != owner.ID || feedback.ID != stored.ID || feedback.Text != "approve_with_notes" {
 					t.Errorf("unexpected wake: %+v", feedback)
 				}
-				return deliveryAcknowledged
+				return WakeAccepted
 			})
 			if woken != test.wake {
 				t.Fatalf("woken=%t, want %t", woken, test.wake)

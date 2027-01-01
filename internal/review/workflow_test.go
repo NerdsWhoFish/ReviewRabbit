@@ -169,11 +169,11 @@ func TestReviewDecisionsAndDeliveryRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s.deliverNext(ctx, func(_ context.Context, agent Session, feedback Feedback) string {
+	s.deliverNext(ctx, func(_ context.Context, agent Session, feedback WakeRequest) WakeResult {
 		if agent.ID != b.ID || feedback.ID != denied.verdict.FeedbackID || feedback.Text != "wake "+feedback.ID {
 			t.Errorf("incorrect wake: %+v %+v", agent, feedback)
 		}
-		return deliveryNotified
+		return WakeNotified
 	})
 	feedback, err := s.ClaimFeedback(ctx, b, denied.verdict.FeedbackID)
 	if err != nil || !strings.HasPrefix(feedback.Text, "request_changes ") {
@@ -219,53 +219,6 @@ func TestGateNeverReleasesViolationsFailuresOrStaleBaseline(t *testing.T) {
 				t.Fatalf("incorrect release: %+v %v", result, err)
 			}
 		})
-	}
-}
-
-func TestEditQuestionEndsHookAndPreservesPendingReview(t *testing.T) {
-	s, err := OpenService(filepath.Join(t.TempDir(), "data"), Operations{
-		AuthorizeRoot: filepath.Abs,
-		Render: func(_ Session, _ Review, delivery Delivery) (string, error) {
-			return delivery.Event + ": " + delivery.Comments[0].Body, nil
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-	owner := newTestAgent(t, s, "a")
-	wrongOwner := newTestAgent(t, s, "b")
-	proposal := testProposal()
-	proposal.ReserveFeedback = true
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	reply := submitAsync(ctx, s, owner, proposal)
-	pending := awaitReview(t, s, owner.ID, Pending)
-	result, err := s.Decide(ctx, pending.ID, Decision{
-		Revision: pending.Revision, Action: "ask_agent", Comments: []Comment{{Body: "Why this approach?"}},
-	})
-	if err != nil || result.Status != Pending || !result.Detached || len(result.Annotations) != 1 {
-		t.Fatalf("question changed review decision: %+v (%v)", result, err)
-	}
-	select {
-	case submitted := <-reply:
-		verdict := submitted.verdict
-		if submitted.err != nil || verdict.Released || verdict.Status != Pending || verdict.FeedbackID == "" {
-			t.Fatalf("question released the patch or lost feedback: %+v", submitted)
-		}
-		if _, err := s.ClaimFeedback(ctx, wrongOwner, verdict.FeedbackID); !errors.Is(err, ErrForbidden) {
-			t.Fatalf("unrelated session could claim the question: %v", err)
-		}
-		feedback, err := s.ClaimFeedback(ctx, owner, verdict.FeedbackID)
-		if err != nil || feedback.Text != "edit_question: Why this approach?" {
-			t.Fatalf("edit hook did not receive the question: %+v (%v)", feedback, err)
-		}
-	case <-ctx.Done():
-		t.Fatal("question did not release the waiting hook")
-	}
-	approval, err := s.Decide(ctx, pending.ID, Decision{Revision: pending.Revision, Action: "approve"})
-	if err != nil || approval.Status != Approved {
-		t.Fatalf("could not approve after the question: %+v (%v)", approval, err)
 	}
 }
 
@@ -315,9 +268,9 @@ func TestWakeKeepsInvalidTemplatesPendingAndRecordsAnUnavailableSession(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.deliverNext(t.Context(), func(context.Context, Session, Feedback) string {
+	s.deliverNext(t.Context(), func(context.Context, Session, WakeRequest) WakeResult {
 		t.Fatal("wake skipped a missing event template")
-		return deliveryFailed
+		return WakeFailed
 	})
 	if current, _ := s.Review(item.ID); current.DeliveryStatus != deliveryPending {
 		t.Fatalf("missing template changed delivery: %+v", current)
@@ -338,14 +291,14 @@ func TestWakeKeepsInvalidTemplatesPendingAndRecordsAnUnavailableSession(t *testi
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.deliverNext(t.Context(), func(_ context.Context, agent Session, feedback Feedback) string {
+		s.deliverNext(t.Context(), func(_ context.Context, agent Session, feedback WakeRequest) WakeResult {
 			if agent.ID != session.ID || feedback.ID != record.ID || feedback.Text != "wake: operator template feedback" {
 				t.Errorf("unexpected wake: %+v", feedback)
 			}
-			return deliveryPending
+			return WakeRetry
 		})
 	}
-	if current, _ := s.Review(item.ID); current.DeliveryStatus != deliveryFailed {
-		t.Fatalf("permanently unavailable session: %+v", current)
+	if current, _ := s.Review(item.ID); current.DeliveryStatus != deliveryClaimOnly {
+		t.Fatalf("exhausted wake did not fall back to hook pickup: %+v", current)
 	}
 }

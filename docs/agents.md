@@ -47,7 +47,9 @@ Merge the shown entries into the trusted project's `.codex/hooks.json`. Review a
 }
 ```
 
-ReviewRabbit previews native `apply_patch` input. Denials and lint findings can reach a waiting tool call. Later feedback can be picked up at hook boundaries or sent through the app server to the matching native thread. Delivered means the agent hook acknowledged receipt or the app server accepted the rendered feedback.
+ReviewRabbit previews native `apply_patch` input. Denials and lint findings can reach a waiting tool call. `Stop` can also return feedback before the turn ends. After a turn finishes, ReviewRabbit checks the matching thread and workspace on the configured daemon and can queue the actual review notes into the idle conversation. A saved, unloaded thread can be resumed after the daemon confirms the queue entry. ReviewRabbit does not force a turn or bypass a paused queue.
+
+If safe automatic attempts cannot hand off the notes, the original session can collect them on a later hook, such as a prompt or resume. **Handed off to agent host** means the hook emitted the feedback or the native queue accepted it and any needed resume succeeded. It does not mean the agent read it. **Handoff unconfirmed** means ReviewRabbit cannot safely send it again automatically. The verdict remains saved in either case.
 
 Multiple update sections for the same file run in patch order. The Inbox shows one diff from the original file to the final result. If the hook cannot preview an edit, the denial gives the reason. For a context mismatch, reread the file and check later sections against the earlier edits. A broker failure identifies whether session registration or review submission failed. If submission timed out, check the Inbox for the pending review.
 
@@ -86,7 +88,7 @@ ReviewRabbit checks the native thread title in the background after Codex hooks 
 
 ## Claude Code
 
-Merge these entries into the trusted project's `.claude/settings.json`. Use Claude Code 2.1.295 or newer for `onFailure`. The asynchronous hooks wait in the original running session. When feedback becomes available, they return the rendered prompt using Claude's `asyncRewake` mechanism. The next `Stop` re-arms the listener. Claude CLI authentication is required to verify live turns.
+Merge these entries into the trusted project's `.claude/settings.json`. Use Claude Code 2.1.295 or newer for `onFailure`. The asynchronous hooks wait in the original running session. When feedback becomes available, they return the rendered prompt using Claude's `asyncRewake` mechanism. The next `Stop` re-arms the listener. Without a listener, the original session can claim feedback on a later prompt or resume. ReviewRabbit does not launch Claude. Hook fixtures verify the reminder output, not receipt in a live Claude turn.
 
 ```json
 {
@@ -148,7 +150,11 @@ The examples give the edit `PreToolUse` hook a 24-hour timeout. For an existing 
 
 While the broker restarts, edit hooks retry for about 30 seconds and honor its `Retry-After` header. If the broker stays unreachable, the edit is denied with a message that ReviewRabbit is restarting or unreachable. Routine broker calls give up after 4 seconds without a reply. Held edits and Claude questions use their own wait limits. [Codex command hooks](https://learn.chatgpt.com/docs/hooks) · [Claude Code hook timeouts](https://code.claude.com/docs/en/hooks#timeouts)
 
-In a pending edit review, save a note and choose **Send to agent** to ask a question. The edit stays pending and the waiting tool invocation ends without applying it, so the agent can respond. A later approval of that review sends feedback to the agent. The agent submits a fresh edit to apply the change.
+In a pending blocking edit review, save an inline or general note and choose **Send to agent** on that card. Only that note is sent. Other notes stay drafts. The write stays held and off disk until you choose **Approve** or **Request changes**. If the hook times out or disconnects on its own, the original tool call cannot apply the edit. A later approval is feedback, not permission for that call to write.
+
+Codex uses the configured shared app-server daemon to send the question to the exact turn that holds the edit. A client running on another daemon or with `--no-daemon` cannot receive that held-turn prompt through the shared daemon. An explicit edit queue review has no native tool call to prompt. Claude Code can claim a question through its configured `asyncRewake` listener while a native edit waits; whether a live Claude session answers before the verdict has not been verified. If automatic handoff cannot happen, the question can wait for a later eligible prompt or resume. **Handed off to agent host** confirms a handoff, not that the model saw or answered the question. **Handoff unconfirmed** is not retried automatically.
+
+If a hook claims a question but doesn't acknowledge it within two minutes, ReviewRabbit marks the handoff unconfirmed rather than making it available to another hook. The originating hook can still acknowledge it. When a PR refresh invalidates the snapshot a question belongs to, confirmed-unsent questions show **Feedback could not be handed off**, even if the file's verdict carries forward.
 
 When an edit hook has ended, an approval without notes stays in the Inbox. The agent can receive a notice through its feedback hook for up to five minutes after the approval. This notice does not wake the agent or enter the Codex turn queue. Approvals with notes, questions, and requests for changes keep their normal feedback delivery.
 
@@ -171,7 +177,7 @@ reviewrabbit agent review-change
 
 The command returns an Inbox link for one review of the current worktree, including committed edits, staged and unstaged edits as they appear on disk, and untracked files allowed by the repository's Git ignore rules. By default, it compares the worktree with the merge base of the local `origin/HEAD`, `origin/main`, or `main` ref. Use `--base REF` for a different target. The command uses local Git state.
 
-Leave inline notes, ask the agent a question, or approve the full change in the Inbox. The review is separate from the live edit hooks and always waits for a human decision. Before publishing, the agent should run `reviewrabbit agent change-status REVIEW_ID` and verify `readyToPublish: true`. That requires approval, matching contents, and a committed change. If the changes no longer match, the agent requests a new review. The commands leave files, commits, remote branches, and pull requests untouched.
+Leave inline or general notes in the Inbox. Use **Send to agent** on a draft to ask about that note without submitting the rest or approving the change. The review is separate from the live edit hooks and always waits for a human decision. Before publishing, the agent should run `reviewrabbit agent change-status REVIEW_ID` and verify `readyToPublish: true`. That requires approval, matching contents, and a committed change. If the changes no longer match, the agent requests a new review. The commands leave files, commits, remote branches, and pull requests untouched.
 
 The review shows binary changes by byte count and digest, and identifies executable-bit changes. It reports an error if a limit or an unsupported entry prevents collecting the full change.
 
@@ -264,7 +270,7 @@ Choose **Dismiss PR review** to remove the PR from the Inbox. Dismissal preserve
 
 1. Read the pinned diff and the imported unresolved threads and PR-wide comments. GitHub comments keep their original author and source link. ReviewRabbit reads the PR and discussion and prepares code tools in the background. Lint findings are advisory.
 2. Run `reviewrabbit agent annotate <review-id>` with the returned file revision and the existing comment format to explain a range or leave a general note. Wait for reviewer decisions or claim local feedback from the originating session as appropriate.
-   The reviewer can save inline or general notes and choose **Send to agent** while a file is still awaiting review. Treat these notes as questions or feedback to answer in the session. The file stays open for a separate decision.
+   The reviewer can choose **Send to agent** on an inline or general draft while a file is still awaiting review. Only that card is sent, with its own handoff status. Answer the question in the session. The file stays open for a separate decision.
 3. If the reviewer wants to respond on GitHub, show the proposed inline comments, summary, and overall action for approval. Use the local feedback to draft them and avoid repeating existing threads. Match each proposed inline comment to a valid side and line of the pinned GitHub diff. Revisit comments whose anchors no longer match.
 4. After explicit approval of the text and action, check the current head with `gh pr view <url> --json headRefOid --jq .headRefOid`. If it differs from the reviewed `head`, refresh the review first. Use `gh` to post only the approved review. ReviewRabbit keeps the decisions local and performs read-only GitHub requests.
 
@@ -287,6 +293,7 @@ Use HTTP over the configured Unix socket, normally `~/.config/reviewrabbit/data/
 | `/session/mode` | `{"mode":"blocking"}` or `{"mode":"non-blocking"}` for the authenticated session |
 | `/session/start` | `{}` to show the authenticated session before its first Inbox item. Returns its public `sessionId` for Inbox links. |
 | `/session/end` | `{}` to close the authenticated session |
+| `/session/stop` | Native hooks only: `{"activityAt":"<RFC3339 timestamp>"}` after a Stop that did not request continuation. Matches the hook's native activity registration. |
 | `/reviews` | Unique `requestId` and `kind`. Use `url` for `github-pr`. Use `title`, `files` or `markdown`, and optional `comments` and `subagent` for `edit` or `markdown`. |
 | `/reviews/{id}/applied` | `revision` and Boolean `applied`, with optional `files` (each a reviewed `path` and Boolean `applied`) and `inputChanged` when the tool input changed after review. A broker that rejects the optional fields with HTTP 400 receives the two required fields again. |
 | `/reviews/{id}/annotations` | `revision` and `comments` |
@@ -299,4 +306,4 @@ When reporting file outcomes, include each reviewed path once. The Inbox shows w
 
 On repeat registration, omit `nativeTitle` if the host did not report its current title. Send an empty string when the host confirms the session has no native title. The initial `name` remains the fallback.
 
-Claim feedback in the originating session. A claim returns `id` and the rendered `text`. Acknowledge only after handing off the text to that session. Keep the acknowledgement ID for retries. A lost confirmation is shown as uncertain and requires reconciliation. An adapter without a wake capability can claim at its supported lifecycle callbacks.
+Claim feedback in the originating session. A claim returns `id` and the rendered `text`. Acknowledge only after handing off the text to that session. Keep the acknowledgement ID for retries. A lost confirmation is shown as unconfirmed and requires reconciliation. An adapter without a wake capability can claim at its supported lifecycle callbacks. Native hooks use the optional `ReviewRabbit-Activity-At` header on registration, start, and end to keep old Stop reports from superseding fresh activity.

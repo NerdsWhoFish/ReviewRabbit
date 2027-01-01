@@ -36,10 +36,11 @@ const (
 var agentRetryWindow = 30 * time.Second
 
 type agentClient struct {
-	http    *http.Client
-	token   string
-	timeout time.Duration
-	details bool
+	http       *http.Client
+	token      string
+	timeout    time.Duration
+	details    bool
+	activityAt time.Time
 }
 
 type agentStatus int
@@ -115,6 +116,9 @@ func (client agentClient) attempt(ctx context.Context, path string, body []byte,
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Authorization", "Bearer "+client.token)
+	if !client.activityAt.IsZero() {
+		request.Header.Set(review.NativeActivityHeader, client.activityAt.Format(time.RFC3339Nano))
+	}
 	result, err := client.http.Do(request)
 	if err != nil {
 		return 0, fmt.Errorf("connect to the local agent interface: %w", err)

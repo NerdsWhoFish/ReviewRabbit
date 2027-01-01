@@ -4,6 +4,7 @@ type Operation =
   | 'inbox.notification'
   | 'review.load'
   | 'review.decision'
+  | 'review.draft_send'
   | 'review.agent_reviewer_skip'
   | 'question.answer'
   | 'session.mode'
@@ -22,7 +23,7 @@ interface Settings {
 
 const path = '/api/telemetry'
 const operations: Operation[] = [
-  'app.render', 'inbox.load', 'inbox.notification', 'review.load', 'review.decision',
+  'app.render', 'inbox.load', 'inbox.notification', 'review.load', 'review.decision', 'review.draft_send',
   'session.mode', 'session.agent_reviewers', 'review.agent_reviewer_skip', 'navigation.inspect', 'source.load',
   'session.close', 'syntax.highlight', 'question.answer', 'review.pr.dismiss',
 ]
@@ -53,6 +54,10 @@ export function captureError(error: unknown, operation: Operation) {
 
 export function captureRequestError(url: string, error: unknown) {
   const pathname = url.split('?')[0]
+  if (pathname.endsWith('/draft-note/send')) {
+    captureError(error, 'review.draft_send')
+    return
+  }
   if (pathname.endsWith('/dismiss-pr')) {
     captureError(error, 'review.pr.dismiss')
     return

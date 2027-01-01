@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Annotation, Comment, Decision, Location, PRGroup, Review } from './review-api'
-import { checkStageTitle, errorMessage, githubSourceURL, post, reviewURL, statusTitle } from './review-api'
+import { checkStageTitle, deliveryTitle, errorMessage, githubSourceURL, post, reviewURL, statusTitle } from './review-api'
 import { fileSelections, lineCount } from './diff'
 import type { LineSelection } from './diff'
 import { CodeNavigation } from './code-navigation'
@@ -18,7 +18,8 @@ import { ActiveCommentEditor, ActiveEditorContext, anchorText, AnnotationCard, c
 import type { ActiveEditor, Draft, Editor, EditorAnchor } from './review-inline-notes'
 import { useCommentDrag } from './use-comment-drag'
 import { useLatestCallback } from './use-latest-callback'
-import { draftStorageKey, useReviewDraft } from './review-draft'
+import { draftComment, draftStorageKey, editorComment, useReviewDraft } from './review-draft'
+import type { DraftChange } from './review-draft'
 import { fileHeadingID, useCurrentFile, useDesktopFiles } from './use-current-file'
 import type { FileJump } from './use-current-file'
 import { documentLines, markdownPath } from './review-lines'
@@ -64,7 +65,16 @@ function useEditorAnchor(editor: Editor | null): EditorAnchor | null {
 
 function FileReviewPanel(props: ReviewPanelProps) {
   const { review, sessionLabel, sessionAgent, backTo, onRefresh, onComplete, wrapLines, onWrapLinesChange } = props
-  const [draft, setDraft, forgetDraft, markDraftSaved] = useReviewDraft(draftStorageKey(review.id, review.revision), review.humanDrafts)
+  const [sendReceipts, setSendReceipts] = useState<Annotation[]>([])
+  const annotations = useMemo(() => {
+    const posted = review.annotations ?? noAnnotations
+    const ids = new Set(posted.map(note => note.id))
+    return [...posted, ...sendReceipts.filter(note => !ids.has(note.id))]
+  }, [review.annotations, sendReceipts])
+  const sent = useMemo(() => new Map(annotations.flatMap(note => note.sentDraftId ? [[note.sentDraftId, note] as const] : [])), [annotations])
+  const [draft, setDraft, forgetDraft, acknowledgeDraft, consumeDrafts] = useReviewDraft(
+    draftStorageKey(review.id, review.revision), review.humanDrafts, review.draftSequence ?? 0, sent, sendReceipts,
+  )
   const tree = useMemo(() => buildReviewFileTree(review.files ?? []), [review.files])
   const files = useMemo(() => reviewFilesInTreeOrder(tree), [tree])
   const navigationPaths = useMemo(() => new Set(review.navigationPaths), [review.navigationPaths])
@@ -76,7 +86,6 @@ function FileReviewPanel(props: ReviewPanelProps) {
     review.kind === 'markdown' ? new Map([[markdownPath, { new: markdownLength }]]) : fileLengths,
   ), [fileLengths, markdownLength, review.findings, review.kind])
   const gutterDigits = String(Math.max(markdownLength, ...Array.from(fileLengths.values(), size => Math.max(size.old, size.new)))).length
-  const annotations = review.annotations ?? noAnnotations
   const annotationsByPath = useMemo(() => {
     const byPath = new Map<string, Annotation[]>()
     for (const note of annotations) {
@@ -100,6 +109,9 @@ function FileReviewPanel(props: ReviewPanelProps) {
   const [noteError, setNoteError] = useState('')
   const [draftError, setDraftError] = useState('')
   const [savingNote, setSavingNote] = useState(false)
+  const [sending, setSending] = useState<string | null>(null)
+  const [sendErrors, setSendErrors] = useState<ReadonlyMap<string, string>>(new Map())
+  const sendInFlight = useRef<string | null>(null)
   const noteWrite = useRef(false)
   const notesPanel = useRef<HTMLElement>(null)
   const editorField = useRef<HTMLTextAreaElement>(null)
@@ -132,6 +144,7 @@ function FileReviewPanel(props: ReviewPanelProps) {
   const discussionNotice = githubDiscussionNotice(pullRequest?.discussionStatus)
   const canComment = pending || canSendFeedback
   const canSubmit = canComment && !(pending && review.kind === 'edit' && review.mode === 'non-blocking')
+  const canAsk = pending && canSubmit && !waitingForReviewers && (!isPullRequest || canSendFeedback)
   const hasDenialFeedback = review.kind === 'edit'
     && review.agentReviews?.some(result => result.status === 'denied' && Boolean(result.reason?.trim())) === true
   const locked = busy !== null || savingNote
@@ -279,15 +292,15 @@ function FileReviewPanel(props: ReviewPanelProps) {
     else title.current?.focus({ preventScroll: true })
   }
 
-  async function persistDraftNote(id: string, comment: Comment | null) {
+  async function persistDraftNote(id: string, comment: Comment | null): Promise<boolean> {
     if (review.kind !== 'edit') return true
     if (noteWrite.current) return false
     noteWrite.current = true
     setSavingNote(true)
     setDraftError('')
     try {
-      await post(reviewURL(review.id) + '/draft-note', { revision: review.revision, id, comment })
-      markDraftSaved(id)
+      const saved = await post<DraftChange>(reviewURL(review.id) + '/draft-note', { revision: review.revision, id, comment })
+      acknowledgeDraft(id, saved)
       return true
     } catch (cause) {
       setDraftError(errorMessage(cause))
@@ -295,6 +308,7 @@ function FileReviewPanel(props: ReviewPanelProps) {
     } finally {
       noteWrite.current = false
       setSavingNote(false)
+      onRefresh()
     }
   }
 
@@ -309,13 +323,7 @@ function FileReviewPanel(props: ReviewPanelProps) {
     // LAN access can use HTTP, where randomUUID is unavailable.
     const id = editor.id ?? (crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint8Array(16)),
       value => value.toString(16).padStart(2, '0')).join(''))
-    const comment: Comment = {
-      body: editor.body.trim(),
-      ...(target ? {
-        path: target.path, side: target.side, line: target.line,
-        endLine: editor.endLine === target.line ? undefined : editor.endLine,
-      } : {}),
-    }
+    const comment = editorComment(editor)
     if (review.kind === 'edit' && !editor.id) updateEditor({ id })
     if (!await persistDraftNote(id, comment)) return
     const next = { id, ...comment }
@@ -323,18 +331,19 @@ function FileReviewPanel(props: ReviewPanelProps) {
     if (target) setSelection({ ...target, endLine: editor.endLine })
     setDraft(previous => ({
       editor: null,
-      comments: previous.comments.some(note => note.id === id)
+      comments: review.kind === 'edit' ? previous.comments : previous.comments.some(note => note.id === id)
         ? previous.comments.map(note => note.id === id ? next : note) : [...previous.comments, next],
     }))
   }
 
   function editComment(comment: Draft) {
+    if (sendInFlight.current === comment.id) return
     const target = commentLocation(comment)
-    edit({ target, body: comment.body, id: comment.id, endLine: comment.endLine, pivot: target?.line })
+    edit({ target, body: comment.body, id: comment.id, original: draftComment(comment), endLine: comment.endLine, pivot: target?.line })
   }
 
   async function removeComment(id: string) {
-    if (locked || !await persistDraftNote(id, null)) return
+    if (locked || sendInFlight.current === id || !await persistDraftNote(id, null)) return
     setDraft(previous => ({ ...previous, comments: previous.comments.filter(note => note.id !== id) }))
   }
 
@@ -361,7 +370,7 @@ function FileReviewPanel(props: ReviewPanelProps) {
   }
 
   async function submit(action: Decision) {
-    if (!canSubmit || busy || editing || waitingForReviewers || noteWrite.current) return
+    if (!canSubmit || busy || editing || waitingForReviewers || noteWrite.current || sendInFlight.current) return
     const submitted = draft.comments
     if (action !== 'approve' && submitted.length === 0 && !(action === 'request_changes' && hasDenialFeedback)) return
     setError('')
@@ -370,12 +379,12 @@ function FileReviewPanel(props: ReviewPanelProps) {
       await post(reviewURL(review.id) + '/decision', {
         revision: review.revision,
         action,
-        comments: submitted.map(({ path, side, line, endLine, body }) => ({ path, side, line, endLine, body })),
+        drafts: submitted.map(note => ({ id: note.id, version: note.version, ...draftComment(note) })),
       })
-      if (action !== 'ask_agent') forgetDraft()
-      setDraft(previous => ({ ...previous, comments: previous.comments.filter(note => !submitted.includes(note)) }))
+      forgetDraft()
+      consumeDrafts(submitted)
       onRefresh()
-      if (action !== 'ask_agent') onComplete(action)
+      onComplete(action)
     } catch (cause) {
       setError(errorMessage(cause))
       onRefresh()
@@ -384,10 +393,40 @@ function FileReviewPanel(props: ReviewPanelProps) {
     }
   }
 
+  async function askAgent(note: Draft) {
+    if (!canAsk || busy || noteWrite.current || sendInFlight.current || sent.has(note.id)) return
+    const failure = (message: string) => setSendErrors(previous => new Map(previous).set(note.id, message))
+    if (review.kind === 'edit' && !note.version) {
+      failure('Edit and save this draft before sending it to the agent.')
+      return
+    }
+    sendInFlight.current = note.id
+    setSending(note.id)
+    setSendErrors(previous => {
+      const next = new Map(previous)
+      next.delete(note.id)
+      return next
+    })
+    try {
+      const receipt = await post<Annotation>(reviewURL(review.id) + '/draft-note/send', {
+        revision: review.revision, id: note.id,
+        ...(review.kind === 'edit' ? { version: note.version } : { comment: draftComment(note) }),
+      })
+      setSendReceipts(previous => [...previous.filter(posted => posted.id !== receipt.id), receipt])
+    } catch (cause) {
+      failure(errorMessage(cause))
+    } finally {
+      sendInFlight.current = null
+      setSending(null)
+      onRefresh()
+    }
+  }
+
   const add = useLatestCallback(commentOn)
   const select = useLatestCallback(revealComment)
   const editDraft = useLatestCallback(editComment)
   const remove = useLatestCallback(removeComment)
+  const send = useLatestCallback(askAgent)
   const inspectCode = useLatestCallback(inspect)
   const changeEditor = useLatestCallback(updateEditor)
   const alternateEditor = useLatestCallback(switchSide)
@@ -396,7 +435,8 @@ function FileReviewPanel(props: ReviewPanelProps) {
   const editorAnchor = useEditorAnchor(editor)
   const notes = useMemo<ReviewNotes>(() => ({
     drafts: draft.comments, editor: editorAnchor, canComment, locked, sessionAgent, add, select, edit: editDraft, remove, drag,
-  }), [draft.comments, editorAnchor, canComment, locked, sessionAgent, add, select, editDraft, remove, drag])
+    send: canAsk ? send : undefined, sending, sendErrors,
+  }), [draft.comments, editorAnchor, canComment, locked, sessionAgent, add, select, editDraft, remove, drag, canAsk, send, sending, sendErrors])
   const activeEditor = useMemo<ActiveEditor | null>(() => canComment && editor ? {
     editor, field: editorField, notice: noteError || draftError, saving: savingNote, onChange: changeEditor, onAlternate: alternateEditor,
     onSubmit: submitEditor, onCancel: cancelEditor,
@@ -422,7 +462,7 @@ function FileReviewPanel(props: ReviewPanelProps) {
           {isPullRequest && <span>Local review</span>}
           {review.localChange && <span>Compared with <code>{review.localChange.base}</code> at <code>{review.localChange.mergeBase.slice(0, 12)}</code></span>}
           {pullRequestURL && <a className="review-github-link" href={pullRequestURL} target="_blank" rel="noreferrer">View pull request</a>}
-          {review.deliveryStatus && <span className="delivery" role="status">Feedback {review.deliveryStatus.replaceAll('_', ' ')}</span>}
+          {review.deliveryStatus && <span className="delivery" data-state={review.deliveryStatus} role="status">{deliveryTitle(review.deliveryStatus)}</span>}
           {(file || review.kind === 'markdown') && <button className="text-button" type="button" aria-pressed={wrapLines}
             onClick={() => onWrapLinesChange(!wrapLines)}>Wrap lines</button>}
         </div>
@@ -523,9 +563,9 @@ function FileReviewPanel(props: ReviewPanelProps) {
           </div>
           {error && <p className="notice" role="alert">{error}</p>}
           {draftError && !editor && <p className="notice" role="alert">{draftError}</p>}
-          {canSubmit && <DecisionBar pending={pending} pullRequest={isPullRequest} canAskAgent={!isPullRequest || canSendFeedback}
+          {canSubmit && <DecisionBar pending={pending} pullRequest={isPullRequest}
             approveLabel={approveLabel} busy={busy} editing={editing} notes={draft.comments.length}
-            hasDenialFeedback={hasDenialFeedback} waitingForReviewers={waitingForReviewers} savingNote={savingNote}
+            hasDenialFeedback={hasDenialFeedback} waitingForReviewers={waitingForReviewers} savingNote={savingNote || sending !== null}
             onSubmit={action => void submit(action)} />}
           </section>
         </aside>

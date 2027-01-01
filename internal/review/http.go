@@ -40,6 +40,7 @@ func (s *Service) Browser(fallback http.Handler, access BrowserAccess) http.Hand
 	})
 	mux.HandleFunc("GET /api/reviews/{id}", s.reviewRequest)
 	mux.HandleFunc("POST /api/reviews/{id}/draft-note", s.humanDraftNoteRequest)
+	mux.HandleFunc("POST /api/reviews/{id}/draft-note/send", s.sendDraftNoteRequest)
 	mux.HandleFunc("POST /api/reviews/{id}/answer", s.answerQuestionRequest)
 	mux.HandleFunc("POST /api/reviews/{id}/dismiss", s.dismissQuestionRequest)
 	mux.HandleFunc("POST /api/reviews/{id}/dismiss-pr", s.dismissPRRequest)
@@ -251,7 +252,12 @@ func (s *Service) AgentAPI() http.Handler {
 	mux.HandleFunc("POST /agent/v1/sessions", func(w http.ResponseWriter, r *http.Request) {
 		var input Registration
 		if decode(w, r, &input) {
-			value, err := s.register(r.Context(), bearer(r), input)
+			at, err := turnObservationTime(r.Header.Get(NativeActivityHeader))
+			if err != nil {
+				reply(w, nil, err)
+				return
+			}
+			value, err := s.register(r.Context(), bearer(r), input, at)
 			reply(w, value, err)
 		}
 	})
@@ -278,13 +284,35 @@ func (s *Service) AgentAPI() http.Handler {
 	mux.HandleFunc("POST /agent/v1/session/start", s.agentOnly(func(w http.ResponseWriter, r *http.Request, session Session) {
 		var input struct{}
 		if decode(w, r, &input) {
-			reply(w, map[string]string{"sessionId": session.ID}, s.StartSession(r.Context(), session.ID))
+			at, err := turnObservationTime(r.Header.Get(NativeActivityHeader))
+			if err == nil {
+				if at.IsZero() {
+					at = time.Now()
+				}
+				err = s.startSession(r.Context(), session.ID, at)
+			}
+			reply(w, map[string]string{"sessionId": session.ID}, err)
 		}
 	}))
 	mux.HandleFunc("POST /agent/v1/session/end", s.agentOnly(func(w http.ResponseWriter, r *http.Request, session Session) {
 		var input struct{}
 		if decode(w, r, &input) {
-			reply(w, nil, s.CloseSession(r.Context(), session.ID))
+			at, err := turnObservationTime(r.Header.Get(NativeActivityHeader))
+			if err == nil {
+				if at.IsZero() {
+					at = time.Now()
+				}
+				err = s.closeSession(r.Context(), session.ID, at)
+			}
+			reply(w, nil, err)
+		}
+	}))
+	mux.HandleFunc("POST /agent/v1/session/stop", s.agentOnly(func(w http.ResponseWriter, r *http.Request, session Session) {
+		var input struct {
+			ActivityAt time.Time `json:"activityAt"`
+		}
+		if decode(w, r, &input) {
+			reply(w, nil, s.observeStop(r.Context(), session, input.ActivityAt))
 		}
 	}))
 	mux.HandleFunc("POST /agent/v1/local-changes", s.agentOnly(func(w http.ResponseWriter, r *http.Request, session Session) {
@@ -336,14 +364,19 @@ func (s *Service) AgentAPI() http.Handler {
 		var input struct {
 			ID          string `json:"id"`
 			WaitSeconds int    `json:"waitSeconds"`
+			Rewake      bool   `json:"rewake"`
 		}
 		if decode(w, r, &input) {
 			if input.WaitSeconds < 0 || input.WaitSeconds > 30 || (input.WaitSeconds > 0 && input.ID != "") {
 				reply(w, nil, ErrInvalid)
 				return
 			}
+			if input.Rewake && (input.WaitSeconds == 0 || !claudeRewakeSession(session)) {
+				reply(w, nil, ErrForbidden)
+				return
+			}
 			if input.WaitSeconds > 0 {
-				value, err := s.WaitFeedback(r.Context(), session, time.Duration(input.WaitSeconds)*time.Second)
+				value, err := s.waitFeedback(r.Context(), session, time.Duration(input.WaitSeconds)*time.Second, input.Rewake)
 				reply(w, value, err)
 				return
 			}
@@ -484,6 +517,8 @@ func reply(w http.ResponseWriter, value any, err error) {
 			status, message = http.StatusConflict, queueError.Error()
 		case errors.Is(err, ErrConflict):
 			status, message = http.StatusConflict, ErrConflict.Error()
+		case errors.Is(err, errDraftChanged):
+			status, message = http.StatusConflict, errDraftChanged.Error()
 		case errors.Is(err, errAgentReviewPending):
 			status, message = http.StatusConflict, "Agent reviews are still running. Wait for them or skip the remaining reviewers."
 		case errors.Is(err, ErrLocalChangeMoved):

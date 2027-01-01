@@ -140,7 +140,7 @@ func (r *relay) sanitize(raw signals) envelope {
 		}
 		entry := exception{Type: kind, Value: kind, Timestamp: now}
 		operation := item.Context["operation"]
-		if slices.Contains([]string{"app.render", "inbox.load", "inbox.notification", "review.load", "review.decision",
+		if slices.Contains([]string{"app.render", "inbox.load", "inbox.notification", "review.load", "review.decision", "review.draft_send",
 			"review.agent_reviewer_skip", "question.answer", "session.mode", "session.agent_reviewers", "session.close",
 			"syntax.highlight", "navigation.inspect", "source.load"}, operation) {
 			entry.Context = map[string]string{"operation": operation}

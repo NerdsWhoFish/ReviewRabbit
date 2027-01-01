@@ -189,16 +189,37 @@ func (s *Service) openPR(ctx context.Context, session Session, key string, reque
 			state.Files[file.Path] = prEntry{PRFileReview: entry, Identity: file.Identity}
 			result.Files = append(result.Files, entry)
 		}
+		superseded := make(map[string]bool)
+		// Same-snapshot reopen or reassignment is not a definitive replacement.
+		snapshotReplaced := previous.Snapshot != state.Snapshot
 		for path, old := range previous.Files {
-			if old.Status != Pending || old.ID == state.Files[path].ID {
+			replaced := old.ID != state.Files[path].ID
+			stale := replaced && old.Status == Pending
+			if !stale && !snapshotReplaced {
 				continue
 			}
 			item, err := get[storedReview](tx, reviews, old.ID)
 			if err != nil {
 				return err
 			}
-			item.Status, item.Reason = Stale, "This pull request file review was superseded."
-			if err := saveReview(tx, item); err != nil {
+			// A carried verdict keeps its review ID, but feedback still belongs to the original snapshot.
+			if snapshotReplaced && (replaced || item.PullRequest.SnapshotKey != state.Snapshot) {
+				item.PRSuperseded = true
+				superseded[item.ID] = true
+			} else if !stale {
+				continue
+			}
+			if stale {
+				item.Status, item.Reason = Stale, "This pull request file review was superseded."
+				if err := saveReview(tx, item); err != nil {
+					return err
+				}
+			} else if err := storeReview(tx, item); err != nil {
+				return err
+			}
+		}
+		if len(superseded) > 0 {
+			if err := failSupersededPRQuestions(tx, superseded); err != nil {
 				return err
 			}
 		}
@@ -237,6 +258,17 @@ func (s *Service) openPR(ctx context.Context, session Session, key string, reque
 		return nil, result, false, err
 	}
 	return &state, result, created, err
+}
+
+func failSupersededPRQuestions(tx *bolt.Tx, superseded map[string]bool) error {
+	return eachOpenDelivery(tx, func(delivery Delivery) error {
+		if !superseded[delivery.ReviewID] || !delivery.draftQuestion() || !claimable(delivery) {
+			return nil
+		}
+		// Claims and wakes in flight may already have handed off their payload.
+		delivery.State = deliveryFailed
+		return saveDelivery(tx, delivery)
+	})
 }
 
 func openPRFile(tx *bolt.Tx, owner Session, state, previous prState, old prEntry,
@@ -319,6 +351,18 @@ func (state prState) allowsFeedback(item Review) bool {
 		(state.SessionID == "" || state.SessionID == item.SessionID)
 }
 
+func (s *Service) checkPRQuestion(tx *bolt.Tx, item Review, owner Session) error {
+	pr := item.PullRequest
+	state, err := get[prState](tx, prProgress, pullRequestKey(pr.RepositoryID, pr.Number))
+	if err != nil {
+		return err
+	}
+	if !state.allowsFeedback(item) || prInboxDismissed(tx, s.sessionThreadKey(owner), pr) {
+		return errPRStaleFeedback
+	}
+	return nil
+}
+
 func (s *Service) decidePR(tx *bolt.Tx, item *storedReview, decision Decision) (string, error) {
 	pr := item.PullRequest
 	key := pullRequestKey(pr.RepositoryID, pr.Number)
@@ -346,20 +390,6 @@ func (s *Service) decidePR(tx *bolt.Tx, item *storedReview, decision Decision) (
 		if decision.Action == "request_changes" {
 			item.Status = Denied
 		}
-	case "ask_agent":
-		if item.Status != Pending {
-			return "", ErrConflict
-		}
-		if len(decision.Comments) == 0 {
-			return "", ErrInvalid
-		}
-		if !state.allowsFeedback(item.Review) {
-			return "", errPRStaleFeedback
-		}
-		if err := queueFeedback(tx, &item.Review, PRQuestionEvent, decision.Comments); err != nil {
-			return "", err
-		}
-		return "", saveReview(tx, *item)
 	case "feedback":
 		if (item.Status != Approved && item.Status != Denied) || len(decision.Comments) == 0 {
 			return "", ErrInvalid

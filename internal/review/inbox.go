@@ -24,12 +24,19 @@ func (s *Service) closeSessionRequest(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) StartSession(ctx context.Context, sessionID string) error {
+	return s.startSession(ctx, sessionID, time.Now())
+}
+
+func (s *Service) startSession(ctx context.Context, sessionID string, at time.Time) error {
 	ctx, span := s.ops.Tracer.Start(ctx, "review.session.start")
 	defer span.End()
 	changed := false
 	err := s.write(ctx, func(tx *bolt.Tx) error {
 		session, err := get[Session](tx, sessions, sessionID)
-		if err != nil || (session.Started && !session.Hidden) {
+		if err != nil {
+			return err
+		}
+		if err := s.observeActivity(tx, session, at); err != nil || (session.Started && !session.Hidden) {
 			return err
 		}
 		session.Started, session.Hidden = true, false
@@ -44,6 +51,10 @@ func (s *Service) StartSession(ctx context.Context, sessionID string) error {
 }
 
 func (s *Service) CloseSession(ctx context.Context, sessionID string) error {
+	return s.closeSession(ctx, sessionID, time.Time{})
+}
+
+func (s *Service) closeSession(ctx context.Context, sessionID string, endedAt time.Time) error {
 	ctx, span := s.ops.Tracer.Start(ctx, "review.session.close")
 	defer span.End()
 	changed := false
@@ -56,6 +67,11 @@ func (s *Service) CloseSession(ctx context.Context, sessionID string) error {
 		group, err := s.threadSessions(tx, session)
 		if err != nil {
 			return err
+		}
+		if !endedAt.IsZero() {
+			if err := s.writeTurnBoundary(tx, session, endedAt, turnEnded); err != nil {
+				return err
+			}
 		}
 		for _, peer := range group {
 			if peer.Hidden {

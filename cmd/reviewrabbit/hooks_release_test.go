@@ -157,7 +157,12 @@ func TestUnrecordedReleaseDeniesTheEditAndReportsItUnapplied(t *testing.T) {
 	if _, err := sessionToken(cfg, pre, root); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(cfg.DataDir, "released"), 0o755); err != nil {
+	dir := filepath.Join(cfg.DataDir, "released")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Set the unsafe permissions explicitly so a private umask cannot mask the failure.
+	if err := os.Chmod(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	var output, diagnostics strings.Builder
